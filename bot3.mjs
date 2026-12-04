@@ -583,32 +583,100 @@ async function submitOtpAndWaitProfileForm(session) {
     filled = true;
   }
 
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(800);
 
-  const confirmBtn =
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator('button, [role="button"], input[type="submit"]').filter({
-        hasText: /^\s*(konfirmasi|confirm|verifikasi|verify|lanjut|continue)\s*$/i,
-      })
-    )) ||
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator('button, [role="button"]').filter({
-        hasText: /konfirmasi|confirm/i,
-      })
-    ));
-
-  if (!confirmBtn) {
-    throw new Error('Tombol "Konfirmasi" pada pop-up OTP tidak ditemukan.');
-  }
-
-  await smartClick(confirmBtn.locator);
-  ui.botSub(index, 'Klik "Konfirmasi" OTP, menunggu form profil...');
-
-  // Tunggu halaman Step 6 ("Selesaikan pembuatan akun Anda")
   const profileFormRegex =
     /selesaikan pembuatan akun anda|finish creating your account|nama depan|first name|ulang tahun|birthday/i;
+  const waitlistDirectRegex =
+    /gabung ke daftar tunggu|join the waitlist|anda dalam daftar tunggu|you['’]?re on the waitlist/i;
+  const submittingRegex =
+    /mengonfirmasi|confirming|memverifikasi|verifying|memproses|processing/i;
+  const otpErrRegex =
+    /kode salah|wrong code|kode tidak valid|invalid code|kadaluarsa|expired|terlalu banyak percobaan|too many attempts/i;
 
-  for (let w = 0; w < 25; w++) {
+  let clickedOrSubmitting = false;
+
+  // Tunggu hingga 10 detik: cek apakah halaman auto-submit ("Mengonfirmasi..."),
+  // sudah langsung pindah ke Step 6, atau tombol "Konfirmasi" aktif siap diklik.
+  for (let check = 0; check < 20; check++) {
+    const hasProfileNow = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(profileFormRegex)
+    );
+    if (hasProfileNow) {
+      ui.botOk(index, 'Form pembuatan akun (Step 6) terbuka');
+      return;
+    }
+
+    const hasWaitlistNow = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(waitlistDirectRegex)
+    );
+    if (hasWaitlistNow) {
+      ui.botOk(index, 'Langsung masuk ke halaman Daftar Tunggu');
+      return;
+    }
+
+    const otpErr = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(otpErrRegex)
+    );
+    if (otpErr) {
+      const errMsg = (await otpErr.locator.innerText().catch(() => 'OTP salah')).trim();
+      throw new Error(`Verifikasi OTP gagal: ${errMsg}`);
+    }
+
+    const isAutoSubmitting = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator('button, [role="button"], [role="progressbar"]').filter({
+        hasText: submittingRegex,
+      })
+    );
+    const hasSpinner = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator('[role="progressbar"]')
+    );
+
+    if (isAutoSubmitting || hasSpinner) {
+      ui.botSub(index, 'OTP sedang diproses ("Mengonfirmasi..."), menunggu halaman berikutnya...');
+      clickedOrSubmitting = true;
+      break;
+    }
+
+    const confirmBtn =
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('button, [role="button"], input[type="submit"]').filter({
+          hasText: /^\s*(konfirmasi|confirm|verifikasi|verify|lanjut|continue)\s*$/i,
+        })
+      )) ||
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('button, [role="button"]').filter({
+          hasText: /konfirmasi|confirm/i,
+        })
+      ));
+
+    if (confirmBtn) {
+      const isDisabled = await confirmBtn.locator
+        .evaluate((el) => {
+          return (
+            el.hasAttribute('disabled') ||
+            el.getAttribute('aria-disabled') === 'true'
+          );
+        })
+        .catch(() => false);
+
+      if (!isDisabled) {
+        await smartClick(confirmBtn.locator);
+        ui.botSub(index, 'Klik "Konfirmasi" OTP, menunggu form profil...');
+        clickedOrSubmitting = true;
+        break;
+      }
+    }
+
+    await page.waitForTimeout(500);
+  }
+
+  if (!clickedOrSubmitting) {
+    ui.botSub(index, 'Menunggu respons verifikasi OTP dari server...');
+  }
+
+  // Tunggu halaman Step 6 ("Selesaikan pembuatan akun Anda") hingga 45 detik (aman untuk VPN)
+  for (let w = 0; w < 45; w++) {
     const hasProfileForm = await findVisibleLocatorInAllFrames(page, (scope) =>
       scope.getByText(profileFormRegex)
     );
@@ -617,8 +685,16 @@ async function submitOtpAndWaitProfileForm(session) {
       return;
     }
 
+    const hasWaitlistNow = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(waitlistDirectRegex)
+    );
+    if (hasWaitlistNow) {
+      ui.botOk(index, 'Langsung masuk ke halaman Daftar Tunggu');
+      return;
+    }
+
     const otpErr = await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.getByText(/kode salah|wrong code|kode tidak valid|invalid code|kadaluarsa|expired/i)
+      scope.getByText(otpErrRegex)
     );
     if (otpErr) {
       const errMsg = (await otpErr.locator.innerText().catch(() => 'OTP salah')).trim();
@@ -843,76 +919,89 @@ async function completeProfileAndWaitlist(session) {
   const profile = generateIndonesianProfile();
   session.profile = profile;
 
-  ui.botSub(
-    index,
-    `Mengisi profil: ${profile.firstName} ${profile.lastName} | Tgl: ${profile.day}-${profile.month}-${profile.year}`
-  );
-
-  // 1. Isi Nama depan & Nama belakang
-  const firstNameInput =
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator(
-        'input[aria-label*="nama depan" i], input[aria-label*="first name" i], input[placeholder*="nama depan" i], input[placeholder*="first name" i], input[name*="first" i]'
-      )
-    )) ||
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator('input[type="text"], input:not([type])').nth(0)
-    ));
-
-  const lastNameInput =
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator(
-        'input[aria-label*="nama belakang" i], input[aria-label*="last name" i], input[placeholder*="nama belakang" i], input[placeholder*="last name" i], input[name*="last" i]'
-      )
-    )) ||
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator('input[type="text"], input:not([type])').nth(1)
-    ));
-
-  if (!firstNameInput || !lastNameInput) {
-    throw new Error('Kolom Nama depan / Nama belakang tidak ditemukan.');
-  }
-
-  await firstNameInput.locator.click().catch(() => {});
-  await firstNameInput.locator.fill(profile.firstName);
-  await page.waitForTimeout(250);
-
-  await lastNameInput.locator.click().catch(() => {});
-  await lastNameInput.locator.fill(profile.lastName);
-  await page.waitForTimeout(350);
-
-  // 2. Atur Ulang tahun: Hari (1-28), Bulan (1-12), Tahun (2000)
-  await selectBirthdayField(page, 'day', profile.day);
-  await selectBirthdayField(page, 'month', profile.month);
-  await selectBirthdayField(page, 'year', profile.year);
-  ui.botOk(index, `Data profil & ulang tahun (${profile.day}/${profile.month}/${profile.year}) terisi`);
-
-  // 3. Klik Konfirmasi
-  const confirmBtn =
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator('button, [role="button"], input[type="submit"]').filter({
-        hasText: /^\s*(konfirmasi|confirm|simpan|save|daftar|sign up|lanjut|continue)\s*$/i,
-      })
-    )) ||
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator('button, [role="button"]').filter({ hasText: /konfirmasi|confirm/i })
-    ));
-
-  if (!confirmBtn) {
-    throw new Error('Tombol "Konfirmasi" pembuatan akun tidak ditemukan.');
-  }
-
-  await smartClick(confirmBtn.locator);
-  ui.botSub(index, 'Klik "Konfirmasi", menunggu halaman Daftar Tunggu...');
-
-  // STEP 7: Tunggu halaman "Gabung ke daftar tunggu untuk Muse"
   const waitlistJoinBtnRegex = /gabung ke daftar tunggu|join the waitlist|join waitlist/i;
   const alreadyOnWaitlistRegex = /anda dalam daftar tunggu|you['’]?re on the waitlist|you are on the waitlist/i;
 
+  const alreadyAtWaitlistScreen =
+    (await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(alreadyOnWaitlistRegex)
+    )) ||
+    (await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator('button, a, [role="button"], [role="link"]').filter({
+        hasText: waitlistJoinBtnRegex,
+      })
+    ));
+
+  if (!alreadyAtWaitlistScreen) {
+    ui.botSub(
+      index,
+      `Mengisi profil: ${profile.firstName} ${profile.lastName} | Tgl: ${profile.day}-${profile.month}-${profile.year}`
+    );
+
+    // 1. Isi Nama depan & Nama belakang
+    const firstNameInput =
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator(
+          'input[aria-label*="nama depan" i], input[aria-label*="first name" i], input[placeholder*="nama depan" i], input[placeholder*="first name" i], input[name*="first" i]'
+        )
+      )) ||
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('input[type="text"], input:not([type])').nth(0)
+      ));
+
+    const lastNameInput =
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator(
+          'input[aria-label*="nama belakang" i], input[aria-label*="last name" i], input[placeholder*="nama belakang" i], input[placeholder*="last name" i], input[name*="last" i]'
+        )
+      )) ||
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('input[type="text"], input:not([type])').nth(1)
+      ));
+
+    if (!firstNameInput || !lastNameInput) {
+      throw new Error('Kolom Nama depan / Nama belakang tidak ditemukan.');
+    }
+
+    await firstNameInput.locator.click().catch(() => {});
+    await firstNameInput.locator.fill(profile.firstName);
+    await page.waitForTimeout(250);
+
+    await lastNameInput.locator.click().catch(() => {});
+    await lastNameInput.locator.fill(profile.lastName);
+    await page.waitForTimeout(350);
+
+    // 2. Atur Ulang tahun: Hari (1-28), Bulan (1-12), Tahun (2000)
+    await selectBirthdayField(page, 'day', profile.day);
+    await selectBirthdayField(page, 'month', profile.month);
+    await selectBirthdayField(page, 'year', profile.year);
+    await page.waitForTimeout(400);
+    ui.botOk(index, `Data profil & ulang tahun (${profile.day}/${profile.month}/${profile.year}) terisi`);
+
+    // 3. Klik Konfirmasi
+    const confirmBtn =
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('button, [role="button"], input[type="submit"]').filter({
+          hasText: /^\s*(konfirmasi|confirm|simpan|save|daftar|sign up|lanjut|continue)\s*$/i,
+        })
+      )) ||
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('button, [role="button"]').filter({ hasText: /konfirmasi|confirm/i })
+      ));
+
+    if (!confirmBtn) {
+      throw new Error('Tombol "Konfirmasi" pembuatan akun tidak ditemukan.');
+    }
+
+    await smartClick(confirmBtn.locator);
+    ui.botSub(index, 'Klik "Konfirmasi", menunggu halaman Daftar Tunggu...');
+  }
+
+  // STEP 7: Tunggu halaman "Gabung ke daftar tunggu untuk Muse"
   let joinWaitlistBtn = null;
   let alreadyJoined = false;
 
-  for (let w = 0; w < 30; w++) {
+  for (let w = 0; w < 45; w++) {
     const doneNow = await findVisibleLocatorInAllFrames(page, (scope) =>
       scope.getByText(alreadyOnWaitlistRegex)
     );
@@ -941,7 +1030,7 @@ async function completeProfileAndWaitlist(session) {
 
     // STEP 8: Tunggu halaman berubah menjadi "Anda dalam daftar tunggu"
     let confirmedWaitlist = false;
-    for (let w = 0; w < 25; w++) {
+    for (let w = 0; w < 35; w++) {
       const hasSuccessText = await findVisibleLocatorInAllFrames(page, (scope) =>
         scope.getByText(alreadyOnWaitlistRegex)
       );
