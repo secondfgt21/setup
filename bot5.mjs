@@ -1,0 +1,885 @@
+/**
+ * Muse.ai Bulk Session Cookie Exporter Bot (Termux & Desktop Playwright Core)
+ * Mendukung 1 akun maupun bulk banyak akun sekaligus secara bersamaan (paralel).
+ * Login ke https://muse.ai/ via Email + OTP, verifikasi cookie sesi
+ * (hatch_sess / __Host-hatch_one_tap), lalu ekspor storageState Playwright
+ * ke file session_<email>.json per akun.
+ *
+ * Jalankan: node bot5.mjs
+ * Opsional langsung bulk via argumen: node bot5.mjs a@mail.com,b@mail.com
+ * Opsional pakai file daftar email: node bot5.mjs emails.txt
+ * Opsional override path Chromium: CHROMIUM_PATH=/path/to/chromium node bot5.mjs
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import readline from 'node:readline';
+
+// PATCH WAJIB TERMUX NATIVE:
+// playwright-core melempar "Error: Unsupported platform: android" saat inisialisasi
+// jika process.platform === 'android'. Patch ke 'linux' SEBELUM dynamic import().
+if (process.platform === 'android') {
+  Object.defineProperty(process, 'platform', {
+    value: 'linux',
+    configurable: true,
+  });
+  process.env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD ||= '1';
+  process.env.XDG_CACHE_HOME ||= path.join(os.homedir(), '.cache');
+}
+
+const { chromium } = await import('playwright-core');
+import { initVpnSession } from './vpn.mjs';
+import { resolveDeviceProfile } from './device-profile.mjs';
+
+const MUSE_URL = 'https://muse.ai/';
+const HEADLESS = process.env.HEADLESS === 'false' ? false : true;
+const SEPARATE_BROWSER_PER_BOT = process.env.SEPARATE_BROWSER_PER_BOT === 'true';
+const BROWSER_LOCALE = 'id-ID';
+const SAVE_ERROR_TO_SDCARD = true;
+
+// ============================================================================
+// TERMINAL UI / LOGGER
+// ============================================================================
+const USE_COLOR = !process.env.NO_COLOR;
+const IS_TTY = Boolean(process.stdout.isTTY);
+const C = {
+  reset: USE_COLOR ? '\x1b[0m' : '',
+  bold: USE_COLOR ? '\x1b[1m' : '',
+  dim: USE_COLOR ? '\x1b[90m' : '',
+  cyan: USE_COLOR ? '\x1b[36m' : '',
+  brightCyan: USE_COLOR ? '\x1b[96m' : '',
+  green: USE_COLOR ? '\x1b[32m' : '',
+  brightGreen: USE_COLOR ? '\x1b[92m' : '',
+  yellow: USE_COLOR ? '\x1b[33m' : '',
+  brightYellow: USE_COLOR ? '\x1b[93m' : '',
+  red: USE_COLOR ? '\x1b[31m' : '',
+  brightRed: USE_COLOR ? '\x1b[91m' : '',
+  white: USE_COLOR ? '\x1b[97m' : '',
+};
+
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+function nowTime() {
+  return new Date().toTimeString().slice(0, 8);
+}
+
+function formatDuration(ms) {
+  const sec = Math.max(0, ms / 1000);
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m ${s}s`;
+}
+
+const ui = {
+  _timer: null,
+  _frame: 0,
+  _spinText: '',
+  _spinStart: 0,
+
+  _clearLine() {
+    if (IS_TTY) process.stdout.write('\r\x1b[2K');
+  },
+
+  _renderSpin() {
+    if (!IS_TTY || !this._spinText) return;
+    const frame = SPINNER_FRAMES[this._frame % SPINNER_FRAMES.length];
+    this._frame += 1;
+    const elapsed = ((Date.now() - this._spinStart) / 1000).toFixed(1);
+    process.stdout.write(
+      `\r\x1b[2K${C.brightCyan}${frame}${C.reset} ${C.white}${this._spinText}${C.reset} ${C.dim}(${elapsed}s)${C.reset}`
+    );
+  },
+
+  spin(text) {
+    this._spinText = String(text || '');
+    this._spinStart = Date.now();
+    if (!IS_TTY) return;
+    if (!this._timer) {
+      this._timer = setInterval(() => this._renderSpin(), 90);
+      if (this._timer.unref) this._timer.unref();
+    }
+    this._renderSpin();
+  },
+
+  stopSpin() {
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+    this._spinText = '';
+    this._clearLine();
+  },
+
+  _print(line) {
+    this._clearLine();
+    process.stdout.write(`${line}\n`);
+    if (IS_TTY && this._spinText) this._renderSpin();
+  },
+
+  banner() {
+    this.stopSpin();
+    console.log('');
+    console.log(`${C.brightCyan}┌────────────────────────────────────────────────────────────┐${C.reset}`);
+    console.log(`${C.brightCyan}│${C.reset} ${C.bold}${C.white}MUSE.AI BULK LOGIN & COOKIE EXPORTER (bot5.mjs)${C.reset}           ${C.brightCyan}│${C.reset}`);
+    console.log(`${C.brightCyan}│${C.reset} ${C.dim}Target: ${MUSE_URL} • Output: session_<email>.json${C.reset}       ${C.brightCyan}│${C.reset}`);
+    console.log(`${C.brightCyan}└────────────────────────────────────────────────────────────┘${C.reset}`);
+  },
+
+  step(tag, msg) {
+    this._print(`${C.dim}[${nowTime()}]${C.reset} ${C.bold}${C.brightCyan}[${tag}]${C.reset} ${C.white}${msg}${C.reset}`);
+    this.spin(msg);
+  },
+
+  ok(msg) {
+    this._print(`   ${C.brightGreen}✓${C.reset} ${C.green}${msg}${C.reset}`);
+  },
+
+  sub(msg) {
+    this._print(`   ${C.cyan}▸${C.reset} ${C.dim}${msg}${C.reset}`);
+  },
+
+  info(msg) {
+    this._print(`   ${C.brightCyan}ℹ${C.reset} ${C.cyan}${msg}${C.reset}`);
+  },
+
+  warn(msg) {
+    this._print(`   ${C.brightYellow}⚠${C.reset} ${C.yellow}${msg}${C.reset}`);
+  },
+
+  fail(msg) {
+    this.stopSpin();
+    this._print(`   ${C.brightRed}✖ ${msg}${C.reset}`);
+  },
+
+  botOk(idx, email, msg) {
+    this._print(
+      `   ${C.brightGreen}✓${C.reset} ${C.bold}[#${idx + 1} ${email}]${C.reset} ${C.green}${msg}${C.reset}`
+    );
+  },
+
+  botSub(idx, email, msg) {
+    this._print(`   ${C.cyan}▸${C.reset} ${C.dim}[#${idx + 1} ${email}] ${msg}${C.reset}`);
+  },
+
+  botFail(idx, email, msg) {
+    this._print(
+      `   ${C.brightRed}✖${C.reset} ${C.bold}[#${idx + 1} ${email}]${C.reset} ${C.red}${msg}${C.reset}`
+    );
+  },
+
+  summary(sessions, elapsedMs) {
+    this.stopSpin();
+    const okList = sessions.filter((s) => s.status === 'done');
+    const failList = sessions.filter((s) => s.status !== 'done');
+
+    console.log('');
+    console.log(`${C.brightCyan}┌────────────────────────────────────────────────────────────┐${C.reset}`);
+    console.log(
+      `${C.brightCyan}│${C.reset} ${C.bold}${C.white}RINGKASAN EKSPOR COOKIE MUSE.AI (${okList.length}/${sessions.length} BERHASIL • ${formatDuration(elapsedMs)})${C.reset}`
+    );
+    console.log(`${C.brightCyan}├────────────────────────────────────────────────────────────┤${C.reset}`);
+    for (const s of sessions) {
+      if (s.status === 'done') {
+        console.log(
+          `${C.brightCyan}│${C.reset} ${C.brightGreen}✓${C.reset} [#${s.index + 1}] ${C.white}${s.email}${C.reset} -> ${C.green}${s.outFilename}${C.reset} (${s.cookieCount} cookie)`
+        );
+      } else {
+        console.log(
+          `${C.brightCyan}│${C.reset} ${C.brightRed}✖${C.reset} [#${s.index + 1}] ${C.white}${s.email}${C.reset} -> ${C.red}${s.error || 'Gagal'}${C.reset}`
+        );
+      }
+    }
+    if (failList.length === 0) {
+      console.log(`${C.brightCyan}│${C.reset} ${C.brightGreen}Semua akun berhasil diekspor.${C.reset}`);
+    }
+    console.log(`${C.brightCyan}└────────────────────────────────────────────────────────────┘${C.reset}`);
+  },
+};
+
+function promptInput(question) {
+  ui.stopSpin();
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  return new Promise((resolve) => {
+    rl.question(question, (answer) => {
+      rl.close();
+      resolve(String(answer || '').trim());
+    });
+  });
+}
+
+// ============================================================================
+// EMAIL PARSING & HELPERS
+// ============================================================================
+function sanitizeFilenameEmail(email) {
+  return String(email || 'user')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
+}
+
+function parseEmailList(rawInput) {
+  const input = String(rawInput || '').trim();
+  if (!input) return [];
+
+  let sourceText = input;
+  // Jika input adalah path file .txt yang ada di disk
+  if (/\.txt$/i.test(input) || (!input.includes('@') && fs.existsSync(path.resolve(process.cwd(), input)))) {
+    const filePath = path.resolve(process.cwd(), input);
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      throw new Error(`File daftar email tidak ditemukan: ${filePath}`);
+    }
+    sourceText = fs.readFileSync(filePath, 'utf8');
+  }
+
+  return sourceText
+    .split(/[\s,;]+/)
+    .map((e) => e.replace(/^[:;.\s'"]+|[:;.\s'"]+$/g, '').trim())
+    .filter(Boolean);
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
+}
+
+// ============================================================================
+// CHROMIUM & PAGE HELPERS
+// ============================================================================
+function resolveChromiumExecutable() {
+  const candidates = [
+    process.env.CHROMIUM_PATH,
+    '/data/data/com.termux/files/usr/bin/chromium-browser',
+    '/data/data/com.termux/files/usr/bin/chromium',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  try {
+    const pwPath = chromium.executablePath();
+    if (pwPath && fs.existsSync(pwPath)) return pwPath;
+  } catch {
+    // Ignore
+  }
+  throw new Error('Binary Chromium tidak ditemukan! Set CHROMIUM_PATH.');
+}
+
+function resolveDownloadDir() {
+  const candidates = [
+    '/storage/emulated/0/Download',
+    path.join(os.homedir(), 'storage', 'downloads'),
+    '/sdcard/Download',
+  ];
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) return dir;
+    } catch {
+      // Ignore
+    }
+  }
+  return null;
+}
+
+async function captureErrorScreenshot(page, idx, email, tag) {
+  if (!page) return;
+  const safeEmail = sanitizeFilenameEmail(email || 'unknown');
+  const filename = `muse-login-err-${idx + 1}-${safeEmail}-${tag}-${Date.now()}.png`;
+  const localPath = path.resolve(process.cwd(), filename);
+  try {
+    await page.screenshot({ path: localPath, fullPage: true });
+    ui.botSub(idx, email, `Screenshot error: ${filename}`);
+    if (SAVE_ERROR_TO_SDCARD) {
+      const dlDir = resolveDownloadDir();
+      if (dlDir) {
+        fs.copyFileSync(localPath, path.join(dlDir, filename));
+      }
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+async function findVisibleLocatorInAllFrames(page, locatorFactory) {
+  const scopes = [page, ...page.frames()];
+  for (const scope of scopes) {
+    try {
+      const list = locatorFactory(scope);
+      const count = Math.min(await list.count(), 30);
+      for (let i = 0; i < count; i++) {
+        const loc = list.nth(i);
+        if (await loc.isVisible().catch(() => false)) {
+          return { scope, locator: loc };
+        }
+      }
+    } catch {
+      // Ignore frame during navigation
+    }
+  }
+  return null;
+}
+
+async function smartClick(locator) {
+  await locator.scrollIntoViewIfNeeded().catch(() => {});
+  try {
+    await locator.click({ timeout: 5000 });
+  } catch {
+    try {
+      await locator.click({ force: true, timeout: 5000 });
+    } catch {
+      await locator.evaluate((el) => el.click());
+    }
+  }
+}
+
+async function typeHuman(locator, text, delayMs = 35) {
+  await locator.scrollIntoViewIfNeeded().catch(() => {});
+  await locator.click().catch(() => {});
+  await locator.fill('').catch(() => {});
+  try {
+    await locator.pressSequentially(String(text), { delay: delayMs });
+  } catch {
+    await locator.fill(String(text));
+  }
+}
+
+// ============================================================================
+// LOGIN FLOW STEPS (PER-ACCOUNT ISOLATED)
+// ============================================================================
+const EMAIL_INPUT_SELECTOR =
+  'input[type="email"], input[name="email"], input[name="identifier"], input[autocomplete="email"], input[placeholder*="email" i], input[placeholder*="surel" i], input[aria-label*="email" i]';
+
+async function openMuseReachFormAndSubmitEmail(session) {
+  const { page, index, email } = session;
+
+  ui.botSub(index, email, `Membuka ${MUSE_URL}...`);
+  await page.goto(MUSE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForTimeout(1500);
+
+  let clickedSignIn = false;
+  let emailFormReady = false;
+
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const emailInput = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator(EMAIL_INPUT_SELECTOR)
+    );
+    if (emailInput) {
+      emailFormReady = true;
+      break;
+    }
+
+    const cookieBtn = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator('button, [role="button"]').filter({
+        hasText: /^\s*(allow all cookies|izinkan semua cookie|accept all|terima semua)\s*$/i,
+      })
+    );
+    if (cookieBtn) {
+      await smartClick(cookieBtn.locator).catch(() => {});
+      await page.waitForTimeout(900);
+      continue;
+    }
+
+    if (!clickedSignIn || attempt % 4 === 2) {
+      const signInBtn =
+        (await findVisibleLocatorInAllFrames(page, (scope) =>
+          scope.locator('button, a, [role="button"], [role="link"]').filter({
+            hasText: /^\s*(sign in|masuk|log in|login|continue with email|lanjutkan dengan email)\s*$/i,
+          })
+        )) ||
+        (await findVisibleLocatorInAllFrames(page, (scope) =>
+          scope.locator('button, a, [role="button"], [role="link"]').filter({
+            hasText: /sign in|masuk|log in|continue with email|lanjutkan dengan email|get started|mulai/i,
+          })
+        ));
+
+      if (signInBtn) {
+        clickedSignIn = true;
+        const txt = (await signInBtn.locator.innerText().catch(() => 'Sign In')).trim();
+        ui.botSub(index, email, `Klik "${txt}"...`);
+        await smartClick(signInBtn.locator).catch(() => {});
+        await page.waitForTimeout(1800);
+        continue;
+      }
+    }
+
+    await page.waitForTimeout(900);
+  }
+
+  if (!emailFormReady) {
+    throw new Error('Form input email login di muse.ai tidak muncul.');
+  }
+
+  const emailFound = await findVisibleLocatorInAllFrames(page, (scope) =>
+    scope.locator(EMAIL_INPUT_SELECTOR)
+  );
+  if (!emailFound) {
+    throw new Error('Kolom input email tidak ditemukan.');
+  }
+
+  ui.botSub(index, email, 'Mengisi email & menekan Continue...');
+  await typeHuman(emailFound.locator, email, 30);
+  await page.waitForTimeout(350);
+
+  const continueBtn =
+    (await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator('button, [role="button"], input[type="submit"]').filter({
+        hasText: /^\s*(continue|lanjutkan|lanjut|berikutnya|next|kirim|submit)\s*$/i,
+      })
+    )) ||
+    (await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator('button[type="submit"], [role="button"]').filter({
+        hasText: /continue|lanjut|next|berikutnya/i,
+      })
+    ));
+
+  if (continueBtn) {
+    await smartClick(continueBtn.locator);
+  } else {
+    await emailFound.locator.press('Enter');
+  }
+
+  const otpPromptRegex =
+    /masukkan kode|enter your code|verification code|kode verifikasi|6-digit|kode 6 digit|kirim ulang kode|resend code/i;
+  const otpInputSelector =
+    'input[autocomplete="one-time-code"], input[inputmode="numeric"], input[maxlength="6"], input[maxlength="1"], input[placeholder*="kode" i], input[placeholder*="code" i], input[aria-label*="kode" i], input[aria-label*="code" i], input[type="tel"], input[type="number"]';
+
+  for (let w = 0; w < 35; w++) {
+    const hasPrompt = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(otpPromptRegex)
+    );
+    const hasOtpInput = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator(otpInputSelector)
+    );
+    if (hasPrompt || hasOtpInput) {
+      session.status = 'awaiting_otp';
+      ui.botOk(index, email, 'Siap di halaman verifikasi kode OTP');
+      return;
+    }
+
+    const emailErr = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(/email tidak valid|invalid email|format email|terlalu sering|too many requests|coba lagi nanti/i)
+    );
+    if (emailErr) {
+      const msg = (await emailErr.locator.innerText().catch(() => 'Email ditolak')).trim();
+      throw new Error(`Email ditolak: ${msg}`);
+    }
+
+    await page.waitForTimeout(850);
+  }
+
+  throw new Error('Timeout menunggu halaman verifikasi kode OTP.');
+}
+
+async function hasRequiredSessionCookies(context) {
+  const museCookies = await context.cookies('https://muse.ai');
+  const allCookies = museCookies.length > 0 ? museCookies : await context.cookies();
+  const hasHatchSess = allCookies.some((c) => c.name === 'hatch_sess' && Boolean(c.value));
+  const hasOneTap = allCookies.some((c) => c.name === '__Host-hatch_one_tap' && Boolean(c.value));
+  return {
+    valid: hasHatchSess || hasOneTap,
+    hasHatchSess,
+    hasOneTap,
+    cookies: allCookies,
+  };
+}
+
+async function fillOtpWaitDashboardAndExport(session) {
+  const { page, context, index, email, otp } = session;
+  ui.botSub(index, email, `Mengisi OTP ${otp}...`);
+
+  let filled = false;
+  const scopes = [page, ...page.frames()];
+  for (const scope of scopes) {
+    const singleDigitBoxes = scope.locator('input[maxlength="1"]');
+    const boxCount = await singleDigitBoxes.count().catch(() => 0);
+    if (boxCount >= 6) {
+      let visibleCount = 0;
+      for (let i = 0; i < 6; i++) {
+        if (await singleDigitBoxes.nth(i).isVisible().catch(() => false)) visibleCount += 1;
+      }
+      if (visibleCount >= 6) {
+        for (let i = 0; i < 6; i++) {
+          await singleDigitBoxes.nth(i).fill(otp[i]).catch(async () => {
+            await singleDigitBoxes.nth(i).pressSequentially(otp[i], { delay: 45 });
+          });
+        }
+        filled = true;
+        break;
+      }
+    }
+  }
+
+  if (!filled) {
+    const specificOtpSelector =
+      'input[autocomplete="one-time-code"], input[inputmode="numeric"], input[maxlength="6"], input[placeholder*="kode" i], input[placeholder*="code" i], input[aria-label*="kode" i], input[aria-label*="code" i], input[type="tel"], input[type="number"]';
+    const otpLoc =
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator(specificOtpSelector)
+      )) ||
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('input[type="text"]:not([readonly])')
+      ));
+    if (!otpLoc) {
+      throw new Error('Kolom input kode OTP tidak ditemukan.');
+    }
+    await typeHuman(otpLoc.locator, otp, 45);
+  }
+
+  await page.waitForTimeout(750);
+
+  const submittingRegex = /mengonfirmasi|confirming|memverifikasi|verifying|memproses|processing/i;
+  const otpErrRegex = /kode salah|wrong code|kode tidak valid|invalid code|kadaluarsa|expired|terlalu banyak/i;
+
+  for (let check = 0; check < 16; check++) {
+    const cookieState = await hasRequiredSessionCookies(context);
+    if (cookieState.valid && /muse\.ai/i.test(page.url())) {
+      break;
+    }
+
+    const otpErr = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(otpErrRegex)
+    );
+    if (otpErr) {
+      const errText = (await otpErr.locator.innerText().catch(() => 'OTP salah')).trim();
+      throw new Error(`Verifikasi OTP gagal: ${errText}`);
+    }
+
+    const isAutoSubmitting = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator('button, [role="button"], [role="progressbar"]').filter({
+        hasText: submittingRegex,
+      })
+    );
+    const hasSpinner = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator('[role="progressbar"]')
+    );
+    if (isAutoSubmitting || hasSpinner) {
+      ui.botSub(index, email, 'OTP diproses, menunggu redirect ke muse.ai...');
+      break;
+    }
+
+    const confirmBtn =
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('button, [role="button"], input[type="submit"]').filter({
+          hasText: /^\s*(konfirmasi|confirm|verifikasi|verify|continue|lanjutkan|lanjut|submit)\s*$/i,
+        })
+      )) ||
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('button, [role="button"]').filter({
+          hasText: /konfirmasi|confirm|verify|verifikasi/i,
+        })
+      ));
+
+    if (confirmBtn) {
+      const isDisabled = await confirmBtn.locator
+        .evaluate((el) => el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true')
+        .catch(() => false);
+      if (!isDisabled) {
+        await smartClick(confirmBtn.locator);
+        ui.botSub(index, email, 'Klik konfirmasi OTP, menunggu redirect...');
+        break;
+      }
+    }
+
+    await page.waitForTimeout(500);
+  }
+
+  let reachedDashboard = false;
+  for (let w = 0; w < 45; w++) {
+    const otpErr = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(otpErrRegex)
+    );
+    if (otpErr) {
+      const errText = (await otpErr.locator.innerText().catch(() => 'OTP salah')).trim();
+      throw new Error(`Verifikasi OTP gagal: ${errText}`);
+    }
+
+    if (w >= 4 && w % 5 === 0) {
+      const consentBtn = await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('button, [role="button"]').filter({
+          hasText: /^\s*(continue|lanjutkan|allow|izinkan)\s*$/i,
+        })
+      );
+      if (consentBtn && !/muse\.ai/i.test(page.url())) {
+        await smartClick(consentBtn.locator).catch(() => {});
+      }
+    }
+
+    const cookieState = await hasRequiredSessionCookies(context);
+    const onMuseDomain = /^https?:\/\/([^/]+\.)?muse\.ai(\/|$)/i.test(page.url());
+    if (onMuseDomain && cookieState.valid) {
+      reachedDashboard = true;
+      break;
+    }
+
+    await page.waitForTimeout(1000);
+  }
+
+  if (!reachedDashboard && /muse\.ai/i.test(page.url())) {
+    await page.waitForLoadState('networkidle').catch(() => {});
+  }
+
+  // Step 7: Cek Validitas Cookie Login
+  const cookieCheck = await hasRequiredSessionCookies(context);
+  if (!cookieCheck.valid) {
+    throw new Error(
+      `Cookie sesi wajib (hatch_sess / __Host-hatch_one_tap) tidak ditemukan. Cookie: ${
+        cookieCheck.cookies.map((c) => c.name).join(', ') || '(kosong)'
+      }`
+    );
+  }
+
+  const foundNames = [
+    cookieCheck.hasHatchSess ? 'hatch_sess' : null,
+    cookieCheck.hasOneTap ? '__Host-hatch_one_tap' : null,
+  ]
+    .filter(Boolean)
+    .join(' & ');
+
+  // Step 8: Export ke File session_<email>.json
+  const outFilename = `session_${sanitizeFilenameEmail(email)}.json`;
+  const outPath = path.resolve(process.cwd(), outFilename);
+  await context.storageState({ path: outPath });
+
+  const saved = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+  session.outFilename = outFilename;
+  session.outPath = outPath;
+  session.cookieCount = Array.isArray(saved.cookies) ? saved.cookies.length : 0;
+  session.status = 'done';
+
+  ui.botOk(
+    index,
+    email,
+    `Tersimpan -> ${outFilename} (${foundNames} • ${session.cookieCount} cookie)`
+  );
+}
+
+// ============================================================================
+// MAIN ORCHESTRATOR (SINGLE & BULK PARALLEL PLAYWRIGHT)
+// ============================================================================
+async function main() {
+  ui.banner();
+
+  // Minta input 1 email atau banyak email (pisah koma / file .txt)
+  const cliArg = process.argv.slice(2).join(' ').trim();
+  let emails = cliArg ? parseEmailList(cliArg) : [];
+
+  while (emails.length === 0 || emails.some((e) => !isValidEmail(e))) {
+    const raw = await promptInput(
+      `\n${C.brightCyan}Masukkan email (1 akun atau pisah koma / file .txt untuk bulk): ${C.reset}`
+    );
+    try {
+      const parsed = parseEmailList(raw);
+      if (parsed.length === 0) {
+        ui.warn('Masukkan minimal 1 alamat email yang valid.');
+        continue;
+      }
+      const invalid = parsed.filter((e) => !isValidEmail(e));
+      if (invalid.length > 0) {
+        ui.warn(`Format email tidak valid: ${invalid.join(', ')}`);
+        continue;
+      }
+      emails = parsed;
+    } catch (err) {
+      ui.warn(err.message);
+    }
+  }
+
+  const startedAt = Date.now();
+  const executablePath = resolveChromiumExecutable();
+  const device = resolveDeviceProfile(executablePath, {
+    layout: process.env.DEVICE_LAYOUT || 'mobile',
+    locale: BROWSER_LOCALE,
+    log: ui,
+  });
+
+  const vpn = await initVpnSession(ui);
+
+  ui.step(
+    '01',
+    `Membuka ${emails.length} BrowserContext bersih secara bersamaan (incognito + anti-deteksi)...`
+  );
+
+  const launchArgs = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--no-zygote',
+    '--disable-blink-features=AutomationControlled',
+    '--disable-popup-blocking',
+    `--lang=${device.locale}`,
+    `--window-size=${device.viewport.width},${device.viewport.height}`,
+  ];
+
+  let sharedBrowser = null;
+  const sessions = [];
+
+  const createSession = async (email, idx) => {
+    let ownBrowser = null;
+    if (SEPARATE_BROWSER_PER_BOT) {
+      ownBrowser = await chromium.launch(
+        vpn.getLaunchOptions({ executablePath, headless: HEADLESS, args: launchArgs })
+      );
+    }
+    const targetBrowser = ownBrowser || sharedBrowser;
+    const context = await targetBrowser.newContext(device.getContextOptions());
+    await device.applyStealth(context);
+    const page = await context.newPage();
+    page.setDefaultTimeout(30000);
+    return {
+      index: idx,
+      email,
+      ownBrowser,
+      context,
+      page,
+      otp: '',
+      status: 'active',
+      error: '',
+      outFilename: '',
+      outPath: '',
+      cookieCount: 0,
+    };
+  };
+
+  if (!SEPARATE_BROWSER_PER_BOT) {
+    sharedBrowser = await chromium.launch(
+      vpn.getLaunchOptions({ executablePath, headless: HEADLESS, args: launchArgs })
+    );
+  }
+
+  const closeSessionBrowser = async (s) => {
+    await s.context?.close().catch(() => {});
+    await s.ownBrowser?.close().catch(() => {});
+  };
+
+  const cleanupAll = async () => {
+    ui.stopSpin();
+    for (const s of sessions) {
+      await closeSessionBrowser(s);
+    }
+    await sharedBrowser?.close().catch(() => {});
+    await vpn.close().catch(() => {});
+  };
+
+  process.on('SIGINT', async () => {
+    ui.warn('\nDihentikan oleh pengguna (SIGINT). Menutup semua browser...');
+    await cleanupAll();
+    process.exit(130);
+  });
+
+  try {
+    const created = await Promise.all(emails.map((email, idx) => createSession(email, idx)));
+    sessions.push(...created);
+
+    if (sessions.length > 0) {
+      await vpn.verifyBrowserIp(sessions[0].context);
+    }
+
+    // FASE 1 (PARALEL): Buka https://muse.ai/ -> Sign In -> Isi Email -> Submit -> Layar OTP
+    ui.step(
+      '02-04',
+      `Menjalankan ${sessions.length} akun secara bersamaan hingga layar kode OTP...`
+    );
+    await Promise.all(
+      sessions.map(async (s) => {
+        try {
+          await openMuseReachFormAndSubmitEmail(s);
+        } catch (err) {
+          s.status = 'failed';
+          s.error = err.message;
+          ui.botFail(s.index, s.email, err.message);
+          await captureErrorScreenshot(s.page, s.index, s.email, 'email');
+          await closeSessionBrowser(s);
+        }
+      })
+    );
+
+    const otpReadySessions = sessions.filter((s) => s.status === 'awaiting_otp');
+    if (otpReadySessions.length === 0) {
+      throw new Error('Semua akun gagal mencapai halaman kode OTP.');
+    }
+
+    // FASE 2: Minta Input Kode OTP untuk semua akun aktif
+    ui.stopSpin();
+    if (otpReadySessions.length === 1) {
+      const target = otpReadySessions[0];
+      let otp = '';
+      while (!/^\d{6}$/.test(otp)) {
+        otp = await promptInput(
+          `\n${C.brightYellow}Masukkan kode OTP (${target.email}): ${C.reset}`
+        );
+        otp = otp.replace(/\s+/g, '').trim();
+        if (!/^\d{6}$/.test(otp)) {
+          ui.warn('Kode OTP harus 6 digit angka.');
+        }
+      }
+      target.otp = otp;
+    } else {
+      console.log('');
+      ui.info(`Urutan akun menunggu OTP (${otpReadySessions.length} akun):`);
+      otpReadySessions.forEach((s, i) => {
+        console.log(`     ${C.brightCyan}${i + 1}.${C.reset} ${C.white}${s.email}${C.reset}`);
+      });
+
+      const otpPromptLabel = otpReadySessions.map((s) => `otp ${s.email}`).join(',');
+      while (true) {
+        const rawOtps = await promptInput(
+          `\n${C.brightYellow}Masukkan ${otpReadySessions.length} kode OTP dipisah koma (${otpPromptLabel}): ${C.reset}`
+        );
+        const otpList = rawOtps
+          .split(/[\s,;]+/)
+          .map((c) => c.replace(/\D/g, '').trim())
+          .filter(Boolean);
+
+        if (otpList.length !== otpReadySessions.length) {
+          ui.warn(
+            `Jumlah OTP (${otpList.length}) harus sama dengan jumlah akun siap (${otpReadySessions.length}).`
+          );
+          continue;
+        }
+        if (otpList.some((c) => !/^\d{6}$/.test(c))) {
+          ui.warn('Semua kode OTP harus tepat 6 digit angka (contoh: 123456,654321).');
+          continue;
+        }
+        otpReadySessions.forEach((s, i) => {
+          s.otp = otpList[i];
+        });
+        break;
+      }
+    }
+
+    // FASE 3 (PARALEL): Isi OTP -> Redirect Dashboard -> Cek Cookie -> Ekspor session_<email>.json
+    ui.step(
+      '06-08',
+      `Verifikasi OTP, cek cookie, & ekspor JSON untuk ${otpReadySessions.length} akun secara bersamaan...`
+    );
+    await Promise.all(
+      otpReadySessions.map(async (s) => {
+        try {
+          await fillOtpWaitDashboardAndExport(s);
+        } catch (err) {
+          s.status = 'failed';
+          s.error = err.message;
+          ui.botFail(s.index, s.email, err.message);
+          await captureErrorScreenshot(s.page, s.index, s.email, 'otp');
+        } finally {
+          await closeSessionBrowser(s);
+        }
+      })
+    );
+
+    ui.summary(sessions, Date.now() - startedAt);
+  } finally {
+    await cleanupAll();
+  }
+}
+
+main().catch((err) => {
+  ui.fail(err.message);
+  process.exitCode = 1;
+});
