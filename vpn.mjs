@@ -74,17 +74,29 @@ function resolveWgConfigFile(preferredPath) {
 }
 
 function resolveWireproxyBinary() {
+  const pathDirs = (process.env.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .map((dir) => path.join(dir, 'wireproxy'));
+
   const candidates = [
     process.env.WIREPROXY_PATH,
     path.resolve(process.cwd(), 'wireproxy'),
+    process.env.PREFIX ? path.join(process.env.PREFIX, 'bin', 'wireproxy') : '',
     '/data/data/com.termux/files/usr/bin/wireproxy',
     path.join(os.homedir(), 'go', 'bin', 'wireproxy'),
+    path.join(os.homedir(), '.local', 'bin', 'wireproxy'),
     '/usr/local/bin/wireproxy',
     '/usr/bin/wireproxy',
+    ...pathDirs,
   ].filter(Boolean);
 
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    } catch {
+      // Ignore invalid path
+    }
   }
   return null;
 }
@@ -202,7 +214,7 @@ export async function initVpnSession(log = {}) {
       activeMode = 'system';
       if (wgConfFile && !wireproxyBin) {
         warn(
-          `File "${path.basename(wgConfFile)}" ditemukan, tetapi binary "wireproxy" belum terpasang. Menggunakan jaringan OS / Proton VPN aktif.`
+          `File "${path.basename(wgConfFile)}" terdeteksi, tetapi "wireproxy" belum terpasang. Install di Termux: "pkg install wireproxy -y" agar tunnel WireGuard berjalan otomatis.`
         );
       }
     }
@@ -216,7 +228,7 @@ export async function initVpnSession(log = {}) {
     }
     if (!wireproxyBin) {
       throw new Error(
-        'Binary "wireproxy" tidak ditemukan! Install di Termux/Linux atau aktifkan aplikasi Proton VPN dan ubah mode ke "system" / "auto".'
+        'Binary "wireproxy" tidak ditemukan! Di Termux jalankan "pkg install wireproxy -y", atau aktifkan aplikasi Proton VPN dan ubah mode ke "system" / "auto".'
       );
     }
 
@@ -312,7 +324,11 @@ export async function initVpnSession(log = {}) {
         const country = data.country || data.country_code || '-';
         ok(`Jaringan Browser: ${data.ip} (${country} • ${isp})`);
 
-        if (cfg.requireProtonOrVpn && !/proton/i.test(`${isp} ${data.connection?.org || ''}`)) {
+        if (
+          cfg.requireProtonOrVpn &&
+          activeMode !== 'wireproxy' &&
+          !/proton|datacamp|m247|packethub/i.test(`${isp} ${data.connection?.org || ''}`)
+        ) {
           throw new Error(
             `IP aktif (${data.ip} - ${isp}) bukan Proton VPN! Pastikan Proton VPN WireGuard sudah terhubung.`
           );
