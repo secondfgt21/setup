@@ -27,6 +27,7 @@ if (process.platform === 'android') {
 
 const { chromium } = await import('playwright-core');
 import { initVpnSession } from './vpn.mjs';
+import { resolveDeviceProfile } from './device-profile.mjs';
 
 const MUSE_URL = 'https://muse.ai/';
 const HEADLESS = true;
@@ -402,6 +403,17 @@ async function smartClick(locator) {
   }
 }
 
+async function typeHuman(locator, text, delayMs = 42) {
+  await locator.scrollIntoViewIfNeeded().catch(() => {});
+  await locator.click().catch(() => {});
+  await locator.fill('').catch(() => {});
+  try {
+    await locator.pressSequentially(String(text), { delay: delayMs });
+  } catch {
+    await locator.fill(String(text));
+  }
+}
+
 function saveSuccessRecord(email, profile) {
   const dd = String(profile.day).padStart(2, '0');
   const mm = String(profile.month).padStart(2, '0');
@@ -481,10 +493,8 @@ async function submitEmailAndWaitOtpPopup(session) {
   }
 
   ui.botSub(index, `Mengisi email: ${email}`);
-  await emailFound.locator.scrollIntoViewIfNeeded().catch(() => {});
-  await emailFound.locator.click().catch(() => {});
-  await emailFound.locator.fill(email);
-  await page.waitForTimeout(400);
+  await typeHuman(emailFound.locator, email, 35);
+  await page.waitForTimeout(450);
 
   const nextBtn =
     (await findVisibleLocatorInAllFrames(page, (scope) =>
@@ -578,8 +588,7 @@ async function submitOtpAndWaitProfileForm(session) {
       throw new Error('Kolom input OTP tidak ditemukan.');
     }
     ui.botSub(index, `Mengisi OTP: ${otp}`);
-    await otpLoc.locator.click().catch(() => {});
-    await otpLoc.locator.fill(otp);
+    await typeHuman(otpLoc.locator, otp, 55);
     filled = true;
   }
 
@@ -963,12 +972,10 @@ async function completeProfileAndWaitlist(session) {
       throw new Error('Kolom Nama depan / Nama belakang tidak ditemukan.');
     }
 
-    await firstNameInput.locator.click().catch(() => {});
-    await firstNameInput.locator.fill(profile.firstName);
-    await page.waitForTimeout(250);
+    await typeHuman(firstNameInput.locator, profile.firstName, 45);
+    await page.waitForTimeout(300);
 
-    await lastNameInput.locator.click().catch(() => {});
-    await lastNameInput.locator.fill(profile.lastName);
+    await typeHuman(lastNameInput.locator, profile.lastName, 45);
     await page.waitForTimeout(350);
 
     // 2. Atur Ulang tahun: Hari (1-28), Bulan (1-12), Tahun (2000)
@@ -1083,6 +1090,11 @@ async function main() {
 
   const startedAt = Date.now();
   const executablePath = resolveChromiumExecutable();
+  const device = resolveDeviceProfile(executablePath, {
+    layout: process.env.DEVICE_LAYOUT || 'mobile',
+    locale: BROWSER_LOCALE,
+    log: ui,
+  });
 
   const vpn = await initVpnSession(ui);
 
@@ -1096,7 +1108,8 @@ async function main() {
     '--no-zygote',
     '--disable-blink-features=AutomationControlled',
     '--disable-popup-blocking',
-    '--window-size=1280,900',
+    `--lang=${device.locale}`,
+    `--window-size=${device.viewport.width},${device.viewport.height}`,
   ];
 
   let sharedBrowser = null;
@@ -1110,15 +1123,8 @@ async function main() {
       );
     }
     const targetBrowser = ownBrowser || sharedBrowser;
-    const context = await targetBrowser.newContext({
-      locale: BROWSER_LOCALE,
-      viewport: { width: 1280, height: 900 },
-      userAgent:
-        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-    });
-    await context.addInitScript(() => {
-      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    });
+    const context = await targetBrowser.newContext(device.getContextOptions());
+    await device.applyStealth(context);
     const page = await context.newPage();
     page.setDefaultTimeout(30000);
     return {

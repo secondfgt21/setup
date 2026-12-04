@@ -15,6 +15,7 @@ if (process.platform === 'android') {
 
 const { chromium } = await import('playwright-core');
 import { initVpnSession } from './vpn.mjs';
+import { resolveDeviceProfile } from './device-profile.mjs';
 
 const PASSWORD_CHANGE_URL =
   'https://myaccount.google.com/signinoptions/password?gar=WzIxXQ&continue=https://myaccount.google.com/security?gar%3DWzIxXQ%26hl%3Did%26utm_source%3DOGB%26utm_medium%3Dact&rapt=AEjHL4OYqrWy2dI3rucTXe9HArW_l_VsfoWqVRNxKMTNALcpMg2qVmvVRmUkZC9IhK7WGzvHyDZ-FXUxcapmLMNw68YeMjjwc7lNfjRNKPCjQ2JLLc5DiMw';
@@ -1046,6 +1047,11 @@ async function processAccount(account, index, total, stats, vpn) {
   ui.spin(`Menyiapkan browser Chromium untuk ${accountLabel}...`);
 
   const executablePath = resolveChromiumExecutable();
+  const device = resolveDeviceProfile(executablePath, {
+    layout: process.env.DEVICE_LAYOUT || 'mobile',
+    locale: BROWSER_LOCALE,
+    log: ui,
+  });
   const baseLaunch = {
     executablePath,
     headless: HEADLESS,
@@ -1057,25 +1063,25 @@ async function processAccount(account, index, total, stats, vpn) {
       '--no-zygote',
       '--disable-blink-features=AutomationControlled',
       '--disable-popup-blocking',
-      '--window-size=1280,900',
+      `--lang=${device.locale}`,
+      `--window-size=${device.viewport.width},${device.viewport.height}`,
     ],
   };
   const browser = await chromium.launch(vpn ? vpn.getLaunchOptions(baseLaunch) : baseLaunch);
 
-  const context = await browser.newContext({
-    locale: BROWSER_LOCALE,
-    viewport: { width: 1280, height: 900 },
-    permissions: useWebsiteTab ? ['clipboard-read', 'clipboard-write'] : [],
-    userAgent:
-      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-  });
+  const context = await browser.newContext(
+    device.getContextOptions({
+      permissions: useWebsiteTab ? ['clipboard-read', 'clipboard-write'] : [],
+    })
+  );
 
   if (vpn) {
     await vpn.verifyBrowserIp(context);
   }
 
+  await device.applyStealth(context);
+
   await context.addInitScript(() => {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     window.__lastCopiedText = '';
     if (navigator.clipboard && navigator.clipboard.writeText) {
       const origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
