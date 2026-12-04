@@ -15,6 +15,15 @@ import net from 'node:net';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+// Patch Termux Android agar playwright-core tidak melempar "Unsupported platform: android"
+if (process.platform === 'android') {
+  Object.defineProperty(process, 'platform', {
+    value: 'linux',
+    configurable: true,
+  });
+}
 
 const DEFAULT_CONFIG = {
   mode: 'auto', // 'auto' | 'wireproxy' | 'proxy' | 'system'
@@ -368,4 +377,92 @@ export async function initVpnSession(log = {}) {
     verifyBrowserIp,
     close,
   };
+}
+
+function resolveChromiumForCheck(pwChromium) {
+  const candidates = [
+    process.env.CHROMIUM_PATH,
+    '/data/data/com.termux/files/usr/bin/chromium-browser',
+    '/data/data/com.termux/files/usr/bin/chromium',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // Ignore
+    }
+  }
+  try {
+    const pwPath = pwChromium.executablePath();
+    if (pwPath && fs.existsSync(pwPath)) return pwPath;
+  } catch {
+    // Ignore
+  }
+  throw new Error('Binary Chromium tidak ditemukan! Set CHROMIUM_PATH.');
+}
+
+async function runCliVpnCheck() {
+  const log = {
+    info: (m) => console.log(`[INFO] ${m}`),
+    warn: (m) => console.warn(`[WARN] ${m}`),
+    ok: (m) => console.log(`[OK]   ${m}`),
+  };
+
+  let vpn = null;
+  let browser = null;
+  try {
+    vpn = await initVpnSession(log);
+    const { chromium } = await import('playwright-core');
+    const executablePath = resolveChromiumForCheck(chromium);
+
+    browser = await chromium.launch(
+      vpn.getLaunchOptions({
+        executablePath,
+        headless: true,
+        args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+      })
+    );
+    const context = await browser.newContext();
+    const data = await vpn.verifyBrowserIp(context, true);
+    await context.close().catch(() => {});
+
+    if (data && data.ip) {
+      const isp = `${data.connection?.isp || ''} ${data.connection?.org || ''}`.trim();
+      const isProton =
+        vpn.mode === 'wireproxy' || /proton|datacamp|m247|packethub/i.test(isp);
+      console.log('');
+      console.log(`Mode   : ${vpn.mode} (${vpn.description})`);
+      console.log(`IP     : ${data.ip}`);
+      console.log(`Negara : ${data.country || '-'} (${data.country_code || '-'})`);
+      console.log(`ISP    : ${isp || '-'}`);
+      console.log(
+        `Status : ${
+          isProton
+            ? 'TERHUBUNG KE PROTON VPN / WIREGUARD'
+            : 'TERHUBUNG KE JARINGAN NON-PROTON (aktifkan Proton VPN / install wireproxy)'
+        }`
+      );
+    } else {
+      console.warn('\nGagal membaca IP publik dari browser.');
+      process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error(`\n[ERROR] ${err.message}`);
+    process.exitCode = 1;
+  } finally {
+    await browser?.close().catch(() => {});
+    await vpn?.close().catch(() => {});
+  }
+}
+
+const isDirectRun =
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectRun) {
+  runCliVpnCheck();
 }
