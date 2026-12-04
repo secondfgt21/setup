@@ -465,17 +465,21 @@ function saveSuccessRecord(email, profile, cloneNum) {
 // HELPER CLONE HUB: BUKA, NAVIGASI "< X >", CARI & CLONE MUSE
 // ============================================================================
 function getCloneHubHeaderInfo(nodes, screen) {
-  // Cari angka halaman di bar atas ("◀  11  ▶") maupun di kanan bawah jika versi UI berbeda
+  const titleNode = nodes.find((n) => /^clone hub$/i.test(n.text.trim()) && n.cy < screen.height * 0.22);
+
+  // Cari angka halaman pada baris yang sama dengan judul "Clone Hub" (atau bar atas/kanan bawah)
   const pageCandidates = nodes.filter((n) => {
     const t = n.text.trim();
     if (!/^\d{1,3}$/.test(t)) return false;
-    const inHeader = n.cy >= screen.height * 0.03 && n.cy <= screen.height * 0.22 && n.cx >= screen.width * 0.45 && n.cx <= screen.width * 0.88;
+    if (titleNode) {
+      return Math.abs(n.cy - titleNode.cy) <= 75 && n.cx > titleNode.bounds.x2 && n.cx <= screen.width * 0.88;
+    }
+    const inHeader = n.cy >= screen.height * 0.045 && n.cy <= screen.height * 0.22 && n.cx >= screen.width * 0.45 && n.cx <= screen.width * 0.88;
     const inBottomRight = n.cy >= screen.height * 0.78 && n.cx >= screen.width * 0.45;
     return inHeader || inBottomRight;
   });
 
   if (pageCandidates.length === 0) return null;
-  // Pilih yang paling cocok di header atau paling bawah-kanan
   const pageNode = pageCandidates[0];
   const pageNum = Number(pageNode.text.trim());
 
@@ -489,14 +493,12 @@ function getCloneHubHeaderInfo(nodes, screen) {
       n.h <= 180
   );
 
-  // Tombol "<" adalah elemen terdekat di sebelah KIRI angka halaman
   const leftCandidates = sameRowNodes
-    .filter((n) => n.cx < pageNode.cx - 12 && pageNode.cx - n.cx <= 200)
+    .filter((n) => n.cx < pageNode.cx - 12 && pageNode.cx - n.cx <= 180)
     .sort((a, b) => (pageNode.cx - a.cx) - (pageNode.cx - b.cx));
 
-  // Tombol ">" adalah elemen terdekat di sebelah KANAN angka halaman (sebelum tombol "+")
   const rightCandidates = sameRowNodes
-    .filter((n) => n.cx > pageNode.cx + 12 && n.cx - pageNode.cx <= 200)
+    .filter((n) => n.cx > pageNode.cx + 12 && n.cx - pageNode.cx <= 180)
     .sort((a, b) => (a.cx - pageNode.cx) - (b.cx - pageNode.cx));
 
   const prevBtn =
@@ -636,11 +638,11 @@ async function findAnyPageWithMuse(driver, screen) {
   if (muse && nav) return { pageNum: nav.pageNum, muse, nodes };
 
   // Mundur ke halaman 1 sampai ketemu icon Muse
-  for (let step = 0; step < 30; step++) {
+  for (let step = 0; step < 20; step++) {
     nav = getCloneHubHeaderInfo(nodes, screen);
     if (!nav || !nav.prevBtn || nav.pageNum <= 1) break;
     tapCoords(driver, nav.prevBtn.cx, nav.prevBtn.cy);
-    await sleep(600);
+    await sleep(550);
     nodes = await dumpUiNodes(driver);
     muse = findMuseTileInCloneHub(nodes, screen);
     nav = getCloneHubHeaderInfo(nodes, screen);
@@ -650,7 +652,7 @@ async function findAnyPageWithMuse(driver, screen) {
   throw new Error('Ikon aplikasi "Muse" tidak ditemukan di Clone Hub! Pastikan Muse sudah di-Add ke Clone Hub.');
 }
 
-async function cloneMuseNextSpaceOnce(driver, screen, knownMaxPage) {
+async function cloneMuseNextSpaceOnce(driver, screen, previousClonePage) {
   let nodes = await dumpUiNodes(driver);
   let muse = findMuseTileInCloneHub(nodes, screen);
   if (!muse) {
@@ -679,11 +681,10 @@ async function cloneMuseNextSpaceOnce(driver, screen, knownMaxPage) {
   tapCoords(driver, menuWait.hit.cx, menuWait.hit.cy);
   await sleep(1600);
 
-  // Tunggu proses cloning selesai dan deteksi nomor space clone baru
+  // Tunggu proses cloning selesai dan baca nomor clone baru langsung dari layar
   let detectedClonePage = 0;
   for (let w = 0; w < 18; w++) {
     const cur = await dumpUiNodes(driver);
-    // Cek apakah masih muncul dialog cloning / menu
     const stillMenu = cur.some((n) => /clone next space/i.test(n.label));
     const navNow = getCloneHubHeaderInfo(cur, screen);
     const namedMuse = cur.find((n) => /muse\s*\((\d+)\)/i.test(n.text.trim()));
@@ -696,18 +697,26 @@ async function cloneMuseNextSpaceOnce(driver, screen, knownMaxPage) {
       }
     }
 
-    if (!stillMenu && navNow && navNow.pageNum > knownMaxPage) {
+    if (!stillMenu && navNow && navNow.pageNum !== pageBefore && navNow.pageNum > previousClonePage) {
       detectedClonePage = navNow.pageNum;
       break;
     }
 
-    await sleep(750);
+    await sleep(700);
   }
 
-  // Jika Clone Hub tidak otomatis pindah ke halaman baru, cek ke halaman paling kanan (>)
+  // Fallback jika Clone Hub tidak berpindah halaman otomatis setelah klik Clone next space
   if (!detectedClonePage) {
-    const { lastPage } = await findHighestExistingSpacePage(driver, screen);
-    detectedClonePage = Math.max(lastPage, knownMaxPage + 1);
+    const cur = await dumpUiNodes(driver);
+    const navNow = getCloneHubHeaderInfo(cur, screen);
+    if (navNow && navNow.pageNum > Math.max(pageBefore, previousClonePage)) {
+      detectedClonePage = navNow.pageNum;
+    } else if (previousClonePage > 0) {
+      detectedClonePage = previousClonePage + 1;
+    } else {
+      const { lastPage } = await findHighestExistingSpacePage(driver, screen);
+      detectedClonePage = lastPage;
+    }
   }
 
   return detectedClonePage;
@@ -1069,15 +1078,15 @@ async function main() {
     // Ignore
   }
 
-  const { lastPage: initialMaxPage } = await findHighestExistingSpacePage(driver, screen);
-  ui.sub(`Halaman space terakhir saat ini di Clone Hub: < ${initialMaxPage} >`);
+  // Pastikan layar Clone Hub saat ini menampilkan Muse (tanpa scan ">" berulang-ulang)
+  await findAnyPageWithMuse(driver, screen);
 
   const jobs = [];
-  let maxPageSeen = initialMaxPage;
+  let lastClonePage = 0;
 
   for (let i = 0; i < emails.length; i++) {
-    const cloneNum = await cloneMuseNextSpaceOnce(driver, screen, maxPageSeen);
-    maxPageSeen = Math.max(maxPageSeen, cloneNum);
+    const cloneNum = await cloneMuseNextSpaceOnce(driver, screen, lastClonePage);
+    lastClonePage = cloneNum;
     jobs.push({
       index: i,
       email: emails[i],
