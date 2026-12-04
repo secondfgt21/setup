@@ -166,7 +166,72 @@ function detectAndroidDriver() {
     // adb belum terpasang / belum tersambung
   }
 
-  // 2. Fallback cek Root (su)
+  // 2. Cek Shizuku (rish) bila adb pair bermasalah di HyperOS/Termux
+  const rishCandidates = [
+    process.env.RISH_PATH,
+    path.resolve(process.cwd(), 'rish'),
+    '/data/data/com.termux/files/usr/bin/rish',
+  ].filter(Boolean);
+
+  for (const rishBin of rishCandidates) {
+    if (!fs.existsSync(rishBin)) continue;
+    try {
+      const rishDir = path.dirname(rishBin);
+      const dexPath = path.join(rishDir, 'rish_shizuku.dex');
+      try {
+        const scriptBody = fs.readFileSync(rishBin, 'utf8');
+        if (scriptBody.includes('RISH_APPLICATION_ID="PKG"') || scriptBody.includes("RISH_APPLICATION_ID='PKG'")) {
+          fs.writeFileSync(
+            rishBin,
+            scriptBody
+              .replace(/RISH_APPLICATION_ID="PKG"/g, 'RISH_APPLICATION_ID="com.termux"')
+              .replace(/RISH_APPLICATION_ID='PKG'/g, "RISH_APPLICATION_ID='com.termux'")
+          );
+        }
+        fs.chmodSync(rishBin, 0o755);
+        if (fs.existsSync(dexPath)) {
+          fs.chmodSync(dexPath, 0o400);
+        }
+      } catch {
+        // Ignore permission fix failures on read-only paths
+      }
+
+      const rishEnv = {
+        ...process.env,
+        RISH_APPLICATION_ID: process.env.RISH_APPLICATION_ID || 'com.termux',
+      };
+      const idOut = execFileSync('sh', [rishBin, '-c', 'id'], {
+        encoding: 'utf8',
+        timeout: 4000,
+        env: rishEnv,
+      });
+      if (/uid=(0|2000)/.test(idOut)) {
+        return {
+          mode: 'shizuku-rish',
+          serial: 'rish',
+          shell(cmd, timeout = 12000) {
+            return execFileSync('sh', [rishBin, '-c', cmd], {
+              encoding: 'utf8',
+              timeout,
+              maxBuffer: 8 * 1024 * 1024,
+              env: rishEnv,
+            });
+          },
+          pull(remotePath, localPath) {
+            execFileSync('sh', [rishBin, '-c', `cp "${remotePath}" "${localPath}"`], {
+              encoding: 'utf8',
+              timeout: 8000,
+              env: rishEnv,
+            });
+          },
+        };
+      }
+    } catch {
+      // Shizuku belum berjalan
+    }
+  }
+
+  // 3. Fallback cek Root (su)
   try {
     const idOut = execFileSync('su', ['-c', 'id'], { encoding: 'utf8', timeout: 3000 });
     if (/uid=0/.test(idOut)) {
@@ -194,14 +259,14 @@ function detectAndroidDriver() {
 
   throw new Error(
     [
-      'ADB belum terhubung dan perangkat tidak root.',
-      'Cara mengaktifkan ADB di Termux (tanpa root):',
-      '  1. pkg install android-tools -y',
-      '  2. Buka Setelan HP -> Opsi Pengembang -> Debugging Nirkabel (Wireless Debugging)',
-      '  3. Pilih "Pasangkan perangkat dengan kode" lalu jalankan di Termux:',
-      '     adb pair 127.0.0.1:<PORT_PAIR>',
-      '     adb connect 127.0.0.1:<PORT_UTAMA>',
-      '  4. Jalankan ulang: node bot4.mjs',
+      'ADB / Shizuku belum terhubung dan perangkat tidak root.',
+      'Cara 1 (ADB Termux):',
+      '  adb kill-server && adb start-server',
+      '  adb pair 192.168.x.x:<PORT_PAIR>   (masukkan kode 6 digit saat diminta)',
+      '  adb connect 192.168.x.x:<PORT_UTAMA>',
+      'Cara 2 (Shizuku - paling stabil di POCO/HyperOS bila adb pair error):',
+      '  Aktifkan Shizuku -> Export files (rish & rish_shizuku.dex) ke folder ~/gpay-closer/',
+      '  Lalu jalankan ulang: node bot4.mjs',
     ].join('\n')
   );
 }
