@@ -576,13 +576,64 @@ async function processApkAccount(driver, pkg, screen, email, idx, total) {
   }
   ui.ok(`Layar OTP muncul untuk ${email}`);
 
+  // Catat activity Muse yang sedang terbuka sebelum pindah ke Termux
+  let museResumeComponent = '';
+  try {
+    const focusOut = driver.shell('dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true');
+    const compMatch = focusOut.match(new RegExp(`(${pkg.replace(/\./g, '\\.')}/[^\\s}]+)`));
+    if (compMatch) museResumeComponent = compMatch[1];
+  } catch {
+    // Ignore
+  }
+
+  // Kirim notifikasi + bunyi + bawa Termux ke depan agar user bebas cek email OTP di HP
+  try {
+    driver.shell(
+      `cmd notification post -S bigtext -t "Muse Bot Butuh OTP" "muse_bot_otp" "Cek OTP untuk ${email}, lalu ketik di Termux." >/dev/null 2>&1 || true`
+    );
+    driver.shell('am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1 || true');
+  } catch {
+    // Ignore
+  }
+  process.stdout.write('\x07');
+  ui.sub('Layar HP dibebaskan sementara—silakan cek email OTP lalu ketik di Termux.');
+
   const otp = await promptInput(`\n${C.brightYellow}👉 Masukkan OTP 6 digit untuk ${email}: ${C.reset}`);
   if (!/^\d{6}$/.test(otp)) {
     throw new Error(`OTP tidak valid ("${otp}"). Harus 6 digit angka.`);
   }
 
+  // Kembalikan APK Muse ke layar depan tanpa mereset halaman OTP
+  ui.sub('Mengembalikan layar APK Muse untuk memasukkan OTP...');
+  try {
+    if (museResumeComponent) {
+      driver.shell(
+        `am start -n ${museResumeComponent} --activity-single-top --activity-reorder-to-front >/dev/null 2>&1 || monkey -p ${pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`
+      );
+    } else {
+      driver.shell(`monkey -p ${pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`);
+    }
+  } catch {
+    // Ignore
+  }
+
+  const otpReadyAgain = await waitForUi(
+    driver,
+    (nodes) =>
+      nodes.some(
+        (n) =>
+          /EditText/i.test(n.cls) ||
+          /masukkan kode|enter your code|kirim ulang kode|resend code/i.test(n.label)
+      ),
+    10000,
+    700
+  );
+  if (!otpReadyAgain) {
+    throw new Error('Gagal kembali ke layar input OTP di APK Muse.');
+  }
+
   // 5. Masukkan OTP & tunggu auto-submit / tap Konfirmasi
-  const nodesOtp = await dumpUiNodes(driver);
+  const nodesOtp = otpReadyAgain.nodes;
   const otpEditBoxes = findAllNodes(nodesOtp, (n) => /EditText/i.test(n.cls));
   if (otpEditBoxes.length >= 6) {
     ui.sub(`Mengisi 6 kotak OTP (${otp})...`);
