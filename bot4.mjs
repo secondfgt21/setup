@@ -1,16 +1,13 @@
 /**
- * Muse from Meta — Clone Hub Bulk Auto-Register & Waitlist Bot
- * Mengontrol aplikasi Clone Hub (com.multibox.clone.hub) & Muse (com.facebook.aura)
- * langsung di HP Android via ADB Wireless Debugging atau Shizuku (rish).
+ * Muse from Meta — Clone Hub Bulk Bot (Fast Mode, ADB / Shizuku)
  *
- * Alur Bulk (misal 5 akun):
- *   1. Buka Clone Hub -> cari Muse -> tekan tahan -> klik "Clone next space" 5x
- *      dan catat nomor space clone (mis. Clone 12 - 16).
- *   2. Buka tiap Muse Clone (#12 .. #16) satu per satu -> isi email -> sampai muncul layar OTP.
- *   3. Bawa Termux ke depan -> minta user input semua OTP sekaligus (dipisah koma).
- *   4. Buka ulang tiap Muse Clone (#12 .. #16) -> masukkan OTP -> isi Nama random Indonesia
- *      & Tanggal Lahir random (1-28 / 1-12 / 2000) -> Konfirmasi -> Gabung daftar tunggu ->
- *      verifikasi "Anda dalam daftar tunggu" -> simpan ke muse-berhasil.txt.
+ * Mekanisme:
+ *   1. User melakukan clone aplikasi Muse secara manual di Clone Hub terlebih dahulu.
+ *   2. User input daftar email (mis. 5 akun) dan nomor halaman awal Muse (mis. 11 -> buka Muse 11 s/d 15).
+ *   3. Fase 1: Bot buka Muse #11 .. #15 satu per satu -> isi email -> berhenti di layar OTP.
+ *   4. Fase 2: Bot bawa Termux ke depan -> minta semua OTP sekaligus dipisah koma.
+ *   5. Fase 3: Bot buka ulang Muse #11 .. #15 -> isi OTP -> isi profil acak Indonesia
+ *      (tgl 1-28, bln 1-12, tahun 2000) -> Konfirmasi -> Gabung daftar tunggu -> muse-berhasil.txt.
  *
  * Jalankan: node bot4.mjs
  */
@@ -93,7 +90,7 @@ const ui = {
   banner() {
     console.log('');
     console.log(`${C.brightCyan}┌───────────────────────────────────────────────────────────┐${C.reset}`);
-    console.log(`${C.brightCyan}│${C.reset} ${C.bold}${C.white}MUSE FROM META — CLONE HUB BULK BOT (ADB / SHIZUKU)${C.reset}      ${C.brightCyan}│${C.reset}`);
+    console.log(`${C.brightCyan}│${C.reset} ${C.bold}${C.white}MUSE FROM META — CLONE HUB BULK BOT (FAST ADB / SHIZUKU)${C.reset}  ${C.brightCyan}│${C.reset}`);
     console.log(`${C.brightCyan}│${C.reset} ${C.dim}Clone Hub: ${CLONE_HUB_PKG} • Pastikan Proton VPN Aktif${C.reset} ${C.brightCyan}│${C.reset}`);
     console.log(`${C.brightCyan}└───────────────────────────────────────────────────────────┘${C.reset}`);
   },
@@ -152,7 +149,7 @@ function detectAndroidDriver() {
       return {
         mode: 'adb',
         serial,
-        shell(cmd, timeout = 12000) {
+        shell(cmd, timeout = 10000) {
           return execFileSync('adb', ['-s', serial, 'shell', cmd], {
             encoding: 'utf8',
             timeout,
@@ -217,7 +214,7 @@ function detectAndroidDriver() {
         return {
           mode: 'shizuku-rish',
           serial: 'rish',
-          shell(cmd, timeout = 12000) {
+          shell(cmd, timeout = 10000) {
             return execFileSync('sh', [rishBin, '-c', cmd], {
               encoding: 'utf8',
               timeout,
@@ -252,7 +249,7 @@ function detectAndroidDriver() {
       return {
         mode: 'su',
         serial: 'local-root',
-        shell(cmd, timeout = 12000) {
+        shell(cmd, timeout = 10000) {
           return execFileSync('su', ['-c', cmd], {
             encoding: 'utf8',
             timeout,
@@ -314,7 +311,7 @@ function getScreenSize(driver) {
 }
 
 // ============================================================================
-// UIAUTOMATOR XML PARSER & INTERAKSI LAYAR
+// UIAUTOMATOR XML PARSER & INTERAKSI CEPAT
 // ============================================================================
 function decodeXmlEntities(str) {
   return String(str || '')
@@ -366,16 +363,16 @@ function parseUiXml(xml) {
 
 async function dumpUiNodes(driver) {
   const xmlRemote = '/data/local/tmp/muse_ui.xml';
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = driver.shell(`rm -f ${xmlRemote}; uiautomator dump ${xmlRemote} >/dev/null 2>&1 && cat ${xmlRemote} 2>/dev/null`);
       if (res && (res.includes('<hierarchy') || res.includes('<node'))) {
         return parseUiXml(res);
       }
     } catch {
-      // Retry bila animasi berjalan
+      // Retry singkat
     }
-    await sleep(550);
+    await sleep(250);
   }
   return [];
 }
@@ -388,7 +385,7 @@ function findAllNodes(nodes, predicate) {
   return nodes.filter((n) => n.enabled && predicate(n));
 }
 
-async function waitForUi(driver, matcherFn, timeoutMs = 25000, pollMs = 900) {
+async function waitForUi(driver, matcherFn, timeoutMs = 20000, pollMs = 450) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const nodes = await dumpUiNodes(driver);
@@ -403,11 +400,7 @@ function tapCoords(driver, x, y) {
   driver.shell(`input tap ${Math.round(x)} ${Math.round(y)}`);
 }
 
-function longPressCoords(driver, x, y, durationMs = 850) {
-  driver.shell(`input swipe ${Math.round(x)} ${Math.round(y)} ${Math.round(x)} ${Math.round(y)} ${durationMs}`);
-}
-
-function swipeCoords(driver, x1, y1, x2, y2, durationMs = 350) {
+function swipeCoords(driver, x1, y1, x2, y2, durationMs = 220) {
   driver.shell(`input swipe ${Math.round(x1)} ${Math.round(y1)} ${Math.round(x2)} ${Math.round(y2)} ${durationMs}`);
 }
 
@@ -420,16 +413,16 @@ function escapeAndroidInputText(text) {
 
 async function typeIntoNode(driver, node, text, clearFirst = true) {
   tapCoords(driver, node.cx, node.cy);
-  await sleep(350);
+  await sleep(150);
   if (clearFirst && node.text && node.text.length > 0) {
     driver.shell('input keyevent 29 --longpress >/dev/null 2>&1 || true');
-    for (let i = 0; i < Math.min(node.text.length + 4, 40); i++) {
+    for (let i = 0; i < Math.min(node.text.length + 2, 35); i++) {
       driver.shell('input keyevent 67');
     }
-    await sleep(200);
+    await sleep(100);
   }
   driver.shell(`input text ${escapeAndroidInputText(text)}`);
-  await sleep(350);
+  await sleep(150);
 }
 
 function captureScreenshot(driver, tag) {
@@ -462,12 +455,11 @@ function saveSuccessRecord(email, profile, cloneNum) {
 }
 
 // ============================================================================
-// HELPER CLONE HUB: BUKA, NAVIGASI "< X >", CARI & CLONE MUSE
+// HELPER CLONE HUB: BUKA & NAVIGASI HALAMAN "< X >"
 // ============================================================================
 function getCloneHubHeaderInfo(nodes, screen) {
   const titleNode = nodes.find((n) => /^clone hub$/i.test(n.text.trim()) && n.cy < screen.height * 0.22);
 
-  // Cari angka halaman pada baris yang sama dengan judul "Clone Hub" (atau bar atas/kanan bawah)
   const pageCandidates = nodes.filter((n) => {
     const t = n.text.trim();
     if (!/^\d{1,3}$/.test(t)) return false;
@@ -524,7 +516,6 @@ function findMuseTileInCloneHub(nodes, screen) {
   );
   if (!museLabel) return null;
 
-  // Cari container/icon di atas label "Muse" agar tap & tekan-tahan kena tepat di icon bulat biru M
   const tileContainer = nodes.find(
     (n) =>
       n !== museLabel &&
@@ -566,8 +557,8 @@ async function openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen) 
     const ready = await waitForUi(
       driver,
       (nodes) => Boolean(getCloneHubHeaderInfo(nodes, screen)) || nodes.some((n) => /clone hub/i.test(n.label)),
-      10000,
-      700
+      7000,
+      350
     );
     if (ready) return ready.nodes;
   }
@@ -575,175 +566,55 @@ async function openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen) 
 }
 
 async function goToCloneHubPage(driver, screen, targetPage) {
-  for (let step = 0; step < 50; step++) {
+  for (let step = 0; step < 30; step++) {
     const nodes = await dumpUiNodes(driver);
     const nav = getCloneHubHeaderInfo(nodes, screen);
     if (!nav) {
-      await sleep(700);
+      await sleep(300);
       continue;
     }
     if (nav.pageNum === targetPage) {
       return { pageNum: nav.pageNum, nodes };
     }
-    if (nav.pageNum < targetPage) {
-      if (!nav.nextBtn) throw new Error(`Tombol ">" tidak ditemukan saat menuju halaman ${targetPage}.`);
-      tapCoords(driver, nav.nextBtn.cx, nav.nextBtn.cy);
-    } else {
-      if (!nav.prevBtn) throw new Error(`Tombol "<" tidak ditemukan saat menuju halaman ${targetPage}.`);
-      tapCoords(driver, nav.prevBtn.cx, nav.prevBtn.cy);
+
+    const diff = targetPage - nav.pageNum;
+    const btn = diff > 0 ? nav.nextBtn : nav.prevBtn;
+    if (!btn) {
+      throw new Error(`Tombol "${diff > 0 ? '>' : '<'}" tidak ditemukan saat menuju halaman ${targetPage}.`);
     }
-    await sleep(650);
+
+    // Jika selisih > 1, tap cepat beruntun maksimal 5x sebelum cek ulang UI agar navigasi kilat
+    const burst = Math.min(Math.abs(diff), 5);
+    for (let t = 0; t < burst; t++) {
+      tapCoords(driver, btn.cx, btn.cy);
+      if (t < burst - 1) await sleep(150);
+    }
+    await sleep(250);
   }
   throw new Error(`Timeout berpindah ke halaman Clone Hub #${targetPage}.`);
 }
 
-async function findHighestExistingSpacePage(driver, screen) {
-  let lastPage = 0;
-  let sameCount = 0;
-  for (let step = 0; step < 40; step++) {
-    const nodes = await dumpUiNodes(driver);
-    const nav = getCloneHubHeaderInfo(nodes, screen);
-    if (!nav) {
-      await sleep(600);
-      continue;
-    }
-    if (step === 0 || nav.pageNum > lastPage) {
-      lastPage = nav.pageNum;
-      sameCount = 0;
-    } else if (nav.pageNum < lastPage) {
-      // Terdeteksi wrap-around kembali ke halaman awal -> mundur 1x ke halaman terakhir
-      if (nav.prevBtn) {
-        tapCoords(driver, nav.prevBtn.cx, nav.prevBtn.cy);
-        await sleep(550);
-      }
-      return { lastPage, nodes: await dumpUiNodes(driver) };
-    } else {
-      sameCount += 1;
-      if (sameCount >= 2) {
-        return { lastPage, nodes };
-      }
-    }
-
-    if (!nav.nextBtn) break;
-    tapCoords(driver, nav.nextBtn.cx, nav.nextBtn.cy);
-    await sleep(550);
-  }
-  return { lastPage: Math.max(1, lastPage), nodes: await dumpUiNodes(driver) };
-}
-
-async function findAnyPageWithMuse(driver, screen) {
-  let nodes = await dumpUiNodes(driver);
-  let muse = findMuseTileInCloneHub(nodes, screen);
-  let nav = getCloneHubHeaderInfo(nodes, screen);
-  if (muse && nav) return { pageNum: nav.pageNum, muse, nodes };
-
-  // Mundur ke halaman 1 sampai ketemu icon Muse
-  for (let step = 0; step < 20; step++) {
-    nav = getCloneHubHeaderInfo(nodes, screen);
-    if (!nav || !nav.prevBtn || nav.pageNum <= 1) break;
-    tapCoords(driver, nav.prevBtn.cx, nav.prevBtn.cy);
-    await sleep(550);
-    nodes = await dumpUiNodes(driver);
-    muse = findMuseTileInCloneHub(nodes, screen);
-    nav = getCloneHubHeaderInfo(nodes, screen);
-    if (muse && nav) return { pageNum: nav.pageNum, muse, nodes };
-  }
-
-  throw new Error('Ikon aplikasi "Muse" tidak ditemukan di Clone Hub! Pastikan Muse sudah di-Add ke Clone Hub.');
-}
-
-async function cloneMuseNextSpaceOnce(driver, screen, previousClonePage) {
-  let nodes = await dumpUiNodes(driver);
-  let muse = findMuseTileInCloneHub(nodes, screen);
-  if (!muse) {
-    const found = await findAnyPageWithMuse(driver, screen);
-    muse = found.muse;
-    nodes = found.nodes;
-  }
-
-  const navBefore = getCloneHubHeaderInfo(nodes, screen);
-  const pageBefore = navBefore ? navBefore.pageNum : 1;
-
-  ui.sub(`Menahan ikon "${muse.label}" (halaman ${pageBefore}) -> klik "Clone next space"...`);
-  longPressCoords(driver, muse.cx, muse.cy, 850);
-
-  const menuWait = await waitForUi(
-    driver,
-    (cur) => cur.find((n) => /clone next space/i.test(n.label)),
-    8000,
-    500
-  );
-  if (!menuWait) {
-    const shot = captureScreenshot(driver, 'clone-menu');
-    throw new Error(`Menu "Clone next space" tidak muncul.${shot ? ` Screenshot: ${shot}` : ''}`);
-  }
-
-  tapCoords(driver, menuWait.hit.cx, menuWait.hit.cy);
-  await sleep(1600);
-
-  // Tunggu proses cloning selesai dan baca nomor clone baru langsung dari layar
-  let detectedClonePage = 0;
-  for (let w = 0; w < 18; w++) {
-    const cur = await dumpUiNodes(driver);
-    const stillMenu = cur.some((n) => /clone next space/i.test(n.label));
-    const navNow = getCloneHubHeaderInfo(cur, screen);
-    const namedMuse = cur.find((n) => /muse\s*\((\d+)\)/i.test(n.text.trim()));
-
-    if (namedMuse) {
-      const m = namedMuse.text.match(/\((\d+)\)/);
-      if (m) {
-        detectedClonePage = Number(m[1]);
-        break;
-      }
-    }
-
-    if (!stillMenu && navNow && navNow.pageNum !== pageBefore && navNow.pageNum > previousClonePage) {
-      detectedClonePage = navNow.pageNum;
-      break;
-    }
-
-    await sleep(700);
-  }
-
-  // Fallback jika Clone Hub tidak berpindah halaman otomatis setelah klik Clone next space
-  if (!detectedClonePage) {
-    const cur = await dumpUiNodes(driver);
-    const navNow = getCloneHubHeaderInfo(cur, screen);
-    if (navNow && navNow.pageNum > Math.max(pageBefore, previousClonePage)) {
-      detectedClonePage = navNow.pageNum;
-    } else if (previousClonePage > 0) {
-      detectedClonePage = previousClonePage + 1;
-    } else {
-      const { lastPage } = await findHighestExistingSpacePage(driver, screen);
-      detectedClonePage = lastPage;
-    }
-  }
-
-  return detectedClonePage;
-}
-
 // ============================================================================
-// HELPER INTERAKSI MUSE (EMAIL, OTP, PROFIL, DAFTAR TUNGGU)
+// FASE 1: BUKA MUSE CLONE -> ISI EMAIL -> SAMPAI MUNCUL KOLOM OTP
 // ============================================================================
 async function openMuseCloneAndFillEmailUntilOtp(driver, cloneHubPkg, cloneHubMainComponent, screen, clonePage, email, idx, total) {
-  ui.step(`EMAIL ${idx + 1}/${total}`, `Buka Muse Clone #${clonePage} -> isi ${email}...`);
+  ui.step(`EMAIL ${idx + 1}/${total}`, `Buka Muse halaman #${clonePage} -> isi ${email}...`);
   await openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen);
   const pageState = await goToCloneHubPage(driver, screen, clonePage);
 
   const museTile = findMuseTileInCloneHub(pageState.nodes, screen);
   if (!museTile) {
     const shot = captureScreenshot(driver, `no-muse-page${clonePage}`);
-    throw new Error(`Ikon Muse di halaman Clone #${clonePage} tidak ditemukan.${shot ? ` Screenshot: ${shot}` : ''}`);
+    throw new Error(`Ikon Muse di halaman #${clonePage} tidak ditemukan.${shot ? ` Screenshot: ${shot}` : ''}`);
   }
 
   tapCoords(driver, museTile.cx, museTile.cy);
-  await sleep(3000);
+  await sleep(1200);
 
-  // Tangani permission dialog & tombol awal sampai kolom email muncul
   const emailPromptRegex = /email|surel|masukkan email|enter.*email/i;
   let emailBox = null;
 
-  for (let w = 0; w < 26; w++) {
+  for (let w = 0; w < 30; w++) {
     const nodes = await dumpUiNodes(driver);
 
     const allowBtn = findNode(
@@ -754,7 +625,7 @@ async function openMuseCloneAndFillEmailUntilOtp(driver, cloneHubPkg, cloneHubMa
     );
     if (allowBtn) {
       tapCoords(driver, allowBtn.cx, allowBtn.cy);
-      await sleep(900);
+      await sleep(400);
       continue;
     }
 
@@ -770,21 +641,21 @@ async function openMuseCloneAndFillEmailUntilOtp(driver, cloneHubPkg, cloneHubMa
       /lanjutkan dengan email|continue with email|daftar|sign up|mulai|get started|masuk|log in/i.test(n.label)
     );
     if (startBtn) {
-      ui.sub(`[Clone #${clonePage}] Tap "${startBtn.label}"...`);
+      ui.sub(`[Muse #${clonePage}] Tap "${startBtn.label}"...`);
       tapCoords(driver, startBtn.cx, startBtn.cy);
-      await sleep(1800);
+      await sleep(800);
       continue;
     }
 
-    await sleep(1000);
+    await sleep(450);
   }
 
   if (!emailBox) {
     const shot = captureScreenshot(driver, `clone${clonePage}-email`);
-    throw new Error(`Kolom email tidak muncul di Muse Clone #${clonePage}.${shot ? ` Screenshot: ${shot}` : ''}`);
+    throw new Error(`Kolom email tidak muncul di Muse #${clonePage}.${shot ? ` Screenshot: ${shot}` : ''}`);
   }
 
-  ui.sub(`[Clone #${clonePage}] Mengisi email: ${email}`);
+  ui.sub(`[Muse #${clonePage}] Mengisi email: ${email}`);
   await typeIntoNode(driver, emailBox, email, true);
 
   const nodesAfterEmail = await dumpUiNodes(driver);
@@ -803,36 +674,39 @@ async function openMuseCloneAndFillEmailUntilOtp(driver, cloneHubPkg, cloneHubMa
       nodes.some((n) =>
         /masukkan kode|enter your code|kode 6 digit|6-digit code|kirim ulang kode|resend code/i.test(n.label)
       ),
-    25000,
-    900
+    20000,
+    450
   );
   if (!otpWait) {
     const shot = captureScreenshot(driver, `clone${clonePage}-otp-screen`);
-    throw new Error(`Layar OTP tidak muncul di Muse Clone #${clonePage}.${shot ? ` Screenshot: ${shot}` : ''}`);
+    throw new Error(`Layar OTP tidak muncul di Muse #${clonePage}.${shot ? ` Screenshot: ${shot}` : ''}`);
   }
 
-  ui.ok(`[Clone #${clonePage}] Sudah di layar input OTP (${email})`);
+  ui.ok(`[Muse #${clonePage}] Sudah di layar input OTP (${email})`);
   return otpWait.nodes;
 }
 
+// ============================================================================
+// FASE 3: INPUT OTP -> PROFIL -> GABUNG DAFTAR TUNGGU
+// ============================================================================
 async function selectDropdownInApk(driver, screen, triggerRegex, optionRegex, scrollDownCount = 0) {
   let nodes = await dumpUiNodes(driver);
   const trigger = findNode(nodes, (n) => triggerRegex.test(n.label) || triggerRegex.test(n.id));
   if (!trigger) return false;
 
   tapCoords(driver, trigger.cx, trigger.cy);
-  await sleep(800);
+  await sleep(350);
 
   for (let s = 0; s <= scrollDownCount; s++) {
     nodes = await dumpUiNodes(driver);
     const opt = findNode(nodes, (n) => optionRegex.test(n.text.trim()) || optionRegex.test(n.desc.trim()));
     if (opt) {
       tapCoords(driver, opt.cx, opt.cy);
-      await sleep(500);
+      await sleep(250);
       return true;
     }
-    swipeCoords(driver, screen.width / 2, screen.height * 0.68, screen.width / 2, screen.height * 0.34, 320);
-    await sleep(450);
+    swipeCoords(driver, screen.width / 2, screen.height * 0.68, screen.width / 2, screen.height * 0.34, 220);
+    await sleep(250);
   }
   return false;
 }
@@ -849,18 +723,17 @@ async function completeMuseCloneOtpAndWaitlist(
   idx,
   total
 ) {
-  ui.step(`OTP ${idx + 1}/${total}`, `Buka Muse Clone #${clonePage} -> kirim OTP ${otp} (${email})...`);
+  ui.step(`OTP ${idx + 1}/${total}`, `Buka Muse halaman #${clonePage} -> kirim OTP ${otp} (${email})...`);
   await openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen);
   const pageState = await goToCloneHubPage(driver, screen, clonePage);
 
   const museTile = findMuseTileInCloneHub(pageState.nodes, screen);
   if (!museTile) {
-    throw new Error(`Ikon Muse di halaman Clone #${clonePage} tidak ditemukan.`);
+    throw new Error(`Ikon Muse di halaman #${clonePage} tidak ditemukan.`);
   }
   tapCoords(driver, museTile.cx, museTile.cy);
-  await sleep(2200);
+  await sleep(1000);
 
-  // Tunggu layar OTP tampil kembali (atau pakai snapshot koordinat jika layar sudah siap)
   let nodesOtp = [];
   for (let w = 0; w < 14; w++) {
     const cur = await dumpUiNodes(driver);
@@ -873,7 +746,7 @@ async function completeMuseCloneOtpAndWaitlist(
       nodesOtp = cur;
       break;
     }
-    await sleep(850);
+    await sleep(400);
   }
   if (nodesOtp.length === 0) {
     nodesOtp = cachedOtpNodes || [];
@@ -881,25 +754,24 @@ async function completeMuseCloneOtpAndWaitlist(
 
   const otpEditBoxes = findAllNodes(nodesOtp, (n) => /EditText/i.test(n.cls));
   if (otpEditBoxes.length >= 6) {
-    ui.sub(`[Clone #${clonePage}] Mengisi 6 kotak OTP (${otp})...`);
+    ui.sub(`[Muse #${clonePage}] Mengisi 6 kotak OTP (${otp})...`);
     for (let i = 0; i < 6; i++) {
       await typeIntoNode(driver, otpEditBoxes[i], otp[i], false);
     }
   } else if (otpEditBoxes.length >= 1) {
-    ui.sub(`[Clone #${clonePage}] Mengisi OTP (${otp})...`);
+    ui.sub(`[Muse #${clonePage}] Mengisi OTP (${otp})...`);
     await typeIntoNode(driver, otpEditBoxes[0], otp, true);
   } else {
-    ui.sub(`[Clone #${clonePage}] Mengisi OTP langsung ke layar (${otp})...`);
+    ui.sub(`[Muse #${clonePage}] Mengisi OTP langsung ke layar (${otp})...`);
     tapCoords(driver, screen.width / 2, Math.round(screen.height * 0.42));
-    await sleep(400);
+    await sleep(200);
     driver.shell(`input text ${escapeAndroidInputText(otp)}`);
-    await sleep(400);
+    await sleep(200);
   }
 
-  await sleep(1200);
+  await sleep(600);
 
-  // Tunggu auto-submit ("Mengonfirmasi...") atau tap Konfirmasi jika belum auto-submit
-  for (let c = 0; c < 8; c++) {
+  for (let c = 0; c < 10; c++) {
     const curNodes = await dumpUiNodes(driver);
     if (
       curNodes.some((n) =>
@@ -911,7 +783,7 @@ async function completeMuseCloneOtpAndWaitlist(
       break;
     }
     if (curNodes.some((n) => /mengonfirmasi|confirming|memverifikasi/i.test(n.label))) {
-      await sleep(1200);
+      await sleep(600);
       continue;
     }
     const confBtn = findNode(curNodes, (n) => /^\s*(konfirmasi|confirm|verifikasi|verify)\s*$/i.test(n.label));
@@ -919,10 +791,9 @@ async function completeMuseCloneOtpAndWaitlist(
       tapCoords(driver, confBtn.cx, confBtn.cy);
       break;
     }
-    await sleep(800);
+    await sleep(450);
   }
 
-  // Tunggu Form Profil ("Selesaikan pembuatan akun Anda") atau langsung Daftar Tunggu
   const postOtp = await waitForUi(
     driver,
     (nodes) =>
@@ -931,13 +802,13 @@ async function completeMuseCloneOtpAndWaitlist(
           n.label
         )
       ),
-    40000,
-    1000
+    35000,
+    500
   );
 
   if (!postOtp) {
     const shot = captureScreenshot(driver, `clone${clonePage}-profile`);
-    throw new Error(`Timeout menunggu form profil di Clone #${clonePage}.${shot ? ` Screenshot: ${shot}` : ''}`);
+    throw new Error(`Timeout menunggu form profil di Muse #${clonePage}.${shot ? ` Screenshot: ${shot}` : ''}`);
   }
 
   const profile = generateIndonesianProfile();
@@ -947,7 +818,7 @@ async function completeMuseCloneOtpAndWaitlist(
 
   if (!alreadyAtWaitlist) {
     ui.sub(
-      `[Clone #${clonePage}] Profil: ${profile.firstName} ${profile.lastName} | ${profile.day}-${profile.month}-${profile.year}`
+      `[Muse #${clonePage}] Profil: ${profile.firstName} ${profile.lastName} | ${profile.day}-${profile.month}-${profile.year}`
     );
     const editFields = findAllNodes(postOtp.nodes, (n) => /EditText/i.test(n.cls));
     if (editFields.length < 2) {
@@ -980,15 +851,14 @@ async function completeMuseCloneOtpAndWaitlist(
     tapCoords(driver, submitProfileBtn.cx, submitProfileBtn.cy);
   }
 
-  // Tunggu "Gabung ke daftar tunggu" atau "Anda dalam daftar tunggu"
   const waitlistScreen = await waitForUi(
     driver,
     (nodes) =>
       nodes.some((n) =>
         /gabung ke daftar tunggu|join the waitlist|anda dalam daftar tunggu|you['’]?re on the waitlist/i.test(n.label)
       ),
-    45000,
-    1000
+    35000,
+    500
   );
   if (!waitlistScreen) {
     const shot = captureScreenshot(driver, `clone${clonePage}-waitlist`);
@@ -1011,8 +881,8 @@ async function completeMuseCloneOtpAndWaitlist(
         nodes.some((n) =>
           /anda dalam daftar tunggu|you['’]?re on the waitlist|you are on the waitlist/i.test(n.label)
         ),
-      35000,
-      1000
+      30000,
+      500
     );
     if (!finalWait) {
       const shot = captureScreenshot(driver, `clone${clonePage}-final`);
@@ -1021,7 +891,7 @@ async function completeMuseCloneOtpAndWaitlist(
   }
 
   saveSuccessRecord(email, profile, clonePage);
-  ui.ok(`BERHASIL! Clone #${clonePage} (${email}) -> Anda dalam daftar tunggu`);
+  ui.ok(`BERHASIL! Muse #${clonePage} (${email}) -> Anda dalam daftar tunggu`);
 }
 
 // ============================================================================
@@ -1039,11 +909,12 @@ async function main() {
   const screen = getScreenSize(driver);
   ui.sub(`Resolusi layar HP: ${screen.width}x${screen.height}`);
 
+  // 1. Input daftar email
   const rawArg = process.argv.slice(2).join(' ').trim();
   const emailInput =
     rawArg ||
     (await promptInput(
-      `\n${C.brightCyan}👉 Masukkan email (pisah koma untuk bulk, contoh: a@x.com,b@x.com): ${C.reset}`
+      `\n${C.brightCyan}👉 Masukkan email (pisah koma untuk bulk, atau file .txt): ${C.reset}`
     ));
 
   let emails = [];
@@ -1065,10 +936,35 @@ async function main() {
     throw new Error('Email belum dimasukkan.');
   }
 
-  // FASE 1: Buka Clone Hub & Clone Muse sebanyak jumlah email
-  ui.step('FASE 1', `Membuka Clone Hub & membuat ${emails.length} clone Muse ("Clone next space")...`);
-  await openCloneHub(driver, cloneHubPkg, '', screen);
+  // 2. Input halaman awal Clone Hub
+  let startPage = 0;
+  while (!Number.isInteger(startPage) || startPage < 1) {
+    const startPageRaw = await promptInput(
+      `${C.brightCyan}👉 Mulai dari Muse halaman berapa di Clone Hub? (contoh: 11): ${C.reset}`
+    );
+    const n = Number(startPageRaw);
+    if (Number.isInteger(n) && n >= 1) {
+      startPage = n;
+    } else {
+      ui.warn('Masukkan angka halaman yang valid (minimal 1, misal 11).');
+    }
+  }
 
+  const endPage = startPage + emails.length - 1;
+  const pageRangeText = emails.length === 1 ? `#${startPage}` : `#${startPage} s/d #${endPage}`;
+  ui.ok(`Target: ${emails.length} akun -> Muse halaman ${pageRangeText}`);
+
+  const jobs = emails.map((email, i) => ({
+    index: i,
+    email,
+    clonePage: startPage + i,
+    otpNodes: null,
+    otp: '',
+    status: 'pending',
+  }));
+
+  // Ambil komponen utama Clone Hub agar balik ke halaman Clone Hub lebih cepat
+  await openCloneHub(driver, cloneHubPkg, '', screen);
   let cloneHubMainComponent = '';
   try {
     const focusOut = driver.shell('dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true');
@@ -1078,32 +974,8 @@ async function main() {
     // Ignore
   }
 
-  // Pastikan layar Clone Hub saat ini menampilkan Muse (tanpa scan ">" berulang-ulang)
-  await findAnyPageWithMuse(driver, screen);
-
-  const jobs = [];
-  let lastClonePage = 0;
-
-  for (let i = 0; i < emails.length; i++) {
-    const cloneNum = await cloneMuseNextSpaceOnce(driver, screen, lastClonePage);
-    lastClonePage = cloneNum;
-    jobs.push({
-      index: i,
-      email: emails[i],
-      clonePage: cloneNum,
-      otpNodes: null,
-      otp: '',
-      status: 'pending',
-    });
-    ui.ok(`Clone ${i + 1}/${emails.length} selesai -> Muse Clone #${cloneNum}`);
-  }
-
-  const cloneRange =
-    jobs.length === 1 ? `#${jobs[0].clonePage}` : `#${jobs[0].clonePage} - #${jobs[jobs.length - 1].clonePage}`;
-  ui.ok(`Semua clone siap (${cloneRange}). Total ${jobs.length} akun.`);
-
-  // FASE 2: Buka setiap Muse clone -> masukkan email -> tunggu sampai layar OTP
-  ui.step('FASE 2', `Membuka Muse ${cloneRange} & mengirim email hingga muncul kolom OTP...`);
+  // FASE 1: Buka Muse #startPage .. #endPage -> isi email -> tunggu sampai layar OTP
+  ui.step('FASE 1', `Membuka Muse ${pageRangeText} & mengirim email hingga layar OTP...`);
   const otpPendingJobs = [];
   for (const job of jobs) {
     try {
@@ -1121,15 +993,15 @@ async function main() {
       otpPendingJobs.push(job);
     } catch (err) {
       job.status = 'failed';
-      ui.fail(`Clone #${job.clonePage} (${job.email}) gagal di tahap email: ${err.message}`);
+      ui.fail(`Muse #${job.clonePage} (${job.email}) gagal di tahap email: ${err.message}`);
     }
   }
 
   if (otpPendingJobs.length === 0) {
-    throw new Error('Tidak ada clone yang berhasil sampai ke layar OTP.');
+    throw new Error('Tidak ada akun yang berhasil sampai ke layar OTP.');
   }
 
-  // FASE 3: Bawa Termux ke depan & minta semua OTP sekaligus dipisah koma
+  // FASE 2: Bawa Termux ke depan & minta semua OTP sekaligus dipisah koma
   try {
     driver.shell(
       `cmd notification post -S bigtext -t "Muse Clone Hub Butuh OTP" "muse_bulk_otp" "Masukkan ${otpPendingJobs.length} OTP di Termux." >/dev/null 2>&1 || true`
@@ -1159,8 +1031,8 @@ async function main() {
     j.otp = otps[idx];
   });
 
-  // FASE 4: Masuk ulang ke masing-masing Muse clone -> masukkan OTP -> Profil -> Daftar Tunggu
-  ui.step('FASE 4', `Menyelesaikan OTP, profil, dan daftar tunggu untuk ${otpPendingJobs.length} clone...`);
+  // FASE 3: Masuk ulang ke masing-masing Muse #startPage .. #endPage -> OTP -> Profil -> Daftar Tunggu
+  ui.step('FASE 3', `Menyelesaikan OTP, profil, dan daftar tunggu untuk ${otpPendingJobs.length} akun...`);
   let okCount = 0;
   for (let idx = 0; idx < otpPendingJobs.length; idx++) {
     const job = otpPendingJobs[idx];
@@ -1181,7 +1053,7 @@ async function main() {
       okCount += 1;
     } catch (err) {
       job.status = 'failed';
-      ui.fail(`Clone #${job.clonePage} (${job.email}) gagal: ${err.message}`);
+      ui.fail(`Muse #${job.clonePage} (${job.email}) gagal: ${err.message}`);
     }
   }
 
