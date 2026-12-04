@@ -58,7 +58,10 @@ const C = {
   white: USE_COLOR ? '\x1b[97m' : '',
 };
 
-const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+function getBoxWidth() {
+  const cols = process.stdout.columns || 48;
+  return Math.max(32, Math.min(cols - 2, 60));
+}
 
 function nowTime() {
   return new Date().toTimeString().slice(0, 8);
@@ -73,63 +76,24 @@ function formatDuration(ms) {
 }
 
 const ui = {
-  _timer: null,
-  _frame: 0,
-  _spinText: '',
-  _spinStart: 0,
-
-  _clearLine() {
-    if (IS_TTY) process.stdout.write('\r\x1b[2K');
-  },
-
-  _renderSpin() {
-    if (!IS_TTY || !this._spinText) return;
-    const frame = SPINNER_FRAMES[this._frame % SPINNER_FRAMES.length];
-    this._frame += 1;
-    const elapsed = ((Date.now() - this._spinStart) / 1000).toFixed(1);
-    process.stdout.write(
-      `\r\x1b[2K${C.brightCyan}${frame}${C.reset} ${C.white}${this._spinText}${C.reset} ${C.dim}(${elapsed}s)${C.reset}`
-    );
-  },
-
-  spin(text) {
-    this._spinText = String(text || '');
-    this._spinStart = Date.now();
-    if (!IS_TTY) return;
-    if (!this._timer) {
-      this._timer = setInterval(() => this._renderSpin(), 90);
-      if (this._timer.unref) this._timer.unref();
-    }
-    this._renderSpin();
-  },
-
-  stopSpin() {
-    if (this._timer) {
-      clearInterval(this._timer);
-      this._timer = null;
-    }
-    this._spinText = '';
-    this._clearLine();
-  },
+  spin() {},
+  stopSpin() {},
 
   _print(line) {
-    this._clearLine();
     process.stdout.write(`${line}\n`);
-    if (IS_TTY && this._spinText) this._renderSpin();
   },
 
   banner() {
-    this.stopSpin();
+    const line = `${C.brightCyan}${'─'.repeat(getBoxWidth())}${C.reset}`;
     console.log('');
-    console.log(`${C.brightCyan}┌────────────────────────────────────────────────────────────┐${C.reset}`);
-    console.log(`${C.brightCyan}│${C.reset} ${C.bold}${C.white}MUSE.AI BULK LOGIN & COOKIE EXPORTER (bot5.mjs)${C.reset}           ${C.brightCyan}│${C.reset}`);
-    console.log(`${C.brightCyan}│${C.reset} ${C.dim}Target: ${MUSE_URL} • Output: session_<email>.json${C.reset}       ${C.brightCyan}│${C.reset}`);
-    console.log(`${C.brightCyan}└────────────────────────────────────────────────────────────┘${C.reset}`);
+    console.log(line);
+    console.log(`${C.bold}${C.white}MUSE.AI BULK LOGIN & COOKIE EXPORTER (bot5)${C.reset}`);
+    console.log(`${C.dim}Single: session_<email>.json | Batch: 1 file (======)${C.reset}`);
+    console.log(line);
   },
 
   step(tag, msg) {
     this._print(`${C.dim}[${nowTime()}]${C.reset} ${C.bold}${C.brightCyan}[${tag}]${C.reset} ${C.white}${msg}${C.reset}`);
-    this.spin(msg);
   },
 
   ok(msg) {
@@ -149,7 +113,6 @@ const ui = {
   },
 
   fail(msg) {
-    this.stopSpin();
     this._print(`   ${C.brightRed}✖ ${msg}${C.reset}`);
   },
 
@@ -169,32 +132,32 @@ const ui = {
     );
   },
 
-  summary(sessions, elapsedMs) {
-    this.stopSpin();
+  summary(sessions, elapsedMs, batchOutPath = '') {
     const okList = sessions.filter((s) => s.status === 'done');
-    const failList = sessions.filter((s) => s.status !== 'done');
+    const divider = `${C.brightCyan}${'─'.repeat(getBoxWidth())}${C.reset}`;
 
     console.log('');
-    console.log(`${C.brightCyan}┌────────────────────────────────────────────────────────────┐${C.reset}`);
+    console.log(divider);
     console.log(
-      `${C.brightCyan}│${C.reset} ${C.bold}${C.white}RINGKASAN EKSPOR COOKIE MUSE.AI (${okList.length}/${sessions.length} BERHASIL • ${formatDuration(elapsedMs)})${C.reset}`
+      `${C.bold}${C.white}RINGKASAN (${okList.length}/${sessions.length} BERHASIL • ${formatDuration(elapsedMs)})${C.reset}`
     );
-    console.log(`${C.brightCyan}├────────────────────────────────────────────────────────────┤${C.reset}`);
+    console.log(divider);
     for (const s of sessions) {
       if (s.status === 'done') {
+        const dest = s.outFilename ? ` -> ${C.green}${s.outFilename}${C.reset}` : '';
         console.log(
-          `${C.brightCyan}│${C.reset} ${C.brightGreen}✓${C.reset} [#${s.index + 1}] ${C.white}${s.email}${C.reset} -> ${C.green}${s.outFilename}${C.reset} (${s.cookieCount} cookie)`
+          `${C.brightGreen}✓${C.reset} [#${s.index + 1}] ${C.white}${s.email}${C.reset}${dest} (${s.cookieCount} cookie)`
         );
       } else {
         console.log(
-          `${C.brightCyan}│${C.reset} ${C.brightRed}✖${C.reset} [#${s.index + 1}] ${C.white}${s.email}${C.reset} -> ${C.red}${s.error || 'Gagal'}${C.reset}`
+          `${C.brightRed}✖${C.reset} [#${s.index + 1}] ${C.white}${s.email}${C.reset} -> ${C.red}${s.error || 'Gagal'}${C.reset}`
         );
       }
     }
-    if (failList.length === 0) {
-      console.log(`${C.brightCyan}│${C.reset} ${C.brightGreen}Semua akun berhasil diekspor.${C.reset}`);
+    if (batchOutPath) {
+      console.log(`${C.brightGreen}✓ File hasil batch:${C.reset} ${C.white}${batchOutPath}${C.reset}`);
     }
-    console.log(`${C.brightCyan}└────────────────────────────────────────────────────────────┘${C.reset}`);
+    console.log(divider);
   },
 };
 
@@ -284,6 +247,18 @@ function resolveDownloadDir() {
     }
   }
   return null;
+}
+
+function copyToDownloadDir(localPath, filename) {
+  const dlDir = resolveDownloadDir();
+  if (!dlDir) return null;
+  try {
+    const targetPath = path.join(dlDir, filename);
+    fs.copyFileSync(localPath, targetPath);
+    return targetPath;
+  } catch {
+    return null;
+  }
 }
 
 async function captureErrorScreenshot(page, idx, email, tag) {
@@ -488,7 +463,7 @@ async function hasRequiredSessionCookies(context) {
   };
 }
 
-async function fillOtpWaitDashboardAndExport(session) {
+async function fillOtpWaitDashboardAndExport(session, isBatch) {
   const { page, context, index, email, otp } = session;
   ui.botSub(index, email, `Mengisi OTP ${otp}...`);
 
@@ -640,22 +615,28 @@ async function fillOtpWaitDashboardAndExport(session) {
     .filter(Boolean)
     .join(' & ');
 
-  // Step 8: Export ke File session_<email>.json
-  const outFilename = `session_${sanitizeFilenameEmail(email)}.json`;
-  const outPath = path.resolve(process.cwd(), outFilename);
-  await context.storageState({ path: outPath });
-
-  const saved = JSON.parse(fs.readFileSync(outPath, 'utf8'));
-  session.outFilename = outFilename;
-  session.outPath = outPath;
-  session.cookieCount = Array.isArray(saved.cookies) ? saved.cookies.length : 0;
+  // Step 8: Ambil storageState; jika single tulis session_<email>.json, jika batch digabung jadi 1 file
+  const storageState = await context.storageState();
+  session.storageState = storageState;
+  session.cookieCount = Array.isArray(storageState.cookies) ? storageState.cookies.length : 0;
   session.status = 'done';
 
-  ui.botOk(
-    index,
-    email,
-    `Tersimpan -> ${outFilename} (${foundNames} • ${session.cookieCount} cookie)`
-  );
+  if (!isBatch) {
+    const outFilename = `session_${sanitizeFilenameEmail(email)}.json`;
+    const outPath = path.resolve(process.cwd(), outFilename);
+    fs.writeFileSync(outPath, JSON.stringify(storageState, null, 2), 'utf8');
+    const dlCopy = copyToDownloadDir(outPath, outFilename);
+    session.outFilename = outFilename;
+    session.outPath = outPath;
+    session.downloadPath = dlCopy || '';
+    ui.botOk(
+      index,
+      email,
+      `Tersimpan -> ${outFilename}${dlCopy ? ` & ${dlCopy}` : ''} (${foundNames} • ${session.cookieCount} cookie)`
+    );
+  } else {
+    ui.botOk(index, email, `Cookie valid (${foundNames} • ${session.cookieCount} cookie)`);
+  }
 }
 
 // ============================================================================
@@ -742,6 +723,7 @@ async function main() {
       error: '',
       outFilename: '',
       outPath: '',
+      storageState: null,
       cookieCount: 0,
     };
   };
@@ -853,15 +835,17 @@ async function main() {
       }
     }
 
-    // FASE 3 (PARALEL): Isi OTP -> Redirect Dashboard -> Cek Cookie -> Ekspor session_<email>.json
+    const isBatch = emails.length > 1;
+
+    // FASE 3 (PARALEL): Isi OTP -> Redirect Dashboard -> Cek Cookie -> Simpan
     ui.step(
       '06-08',
-      `Verifikasi OTP, cek cookie, & ekspor JSON untuk ${otpReadySessions.length} akun secara bersamaan...`
+      `Verifikasi OTP & cek cookie untuk ${otpReadySessions.length} akun secara bersamaan...`
     );
     await Promise.all(
       otpReadySessions.map(async (s) => {
         try {
-          await fillOtpWaitDashboardAndExport(s);
+          await fillOtpWaitDashboardAndExport(s, isBatch);
         } catch (err) {
           s.status = 'failed';
           s.error = err.message;
@@ -873,7 +857,32 @@ async function main() {
       })
     );
 
-    ui.summary(sessions, Date.now() - startedAt);
+    let batchOutPath = '';
+    if (isBatch) {
+      const doneSessions = sessions.filter((s) => s.status === 'done' && s.storageState);
+      if (doneSessions.length > 0) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const batchFilename = `sessions_batch_${stamp}.txt`;
+        batchOutPath = path.resolve(process.cwd(), batchFilename);
+        const combinedContent = doneSessions
+          .map((s) => JSON.stringify(s.storageState, null, 2))
+          .join('\n==============\n');
+        fs.writeFileSync(batchOutPath, combinedContent + '\n', 'utf8');
+        const dlBatchCopy = copyToDownloadDir(batchOutPath, batchFilename);
+        ui.ok(`Hasil batch (${doneSessions.length} akun) disimpan ke: ${batchFilename}`);
+        if (dlBatchCopy) {
+          ui.ok(`Tersalin ke Download HP: ${dlBatchCopy}`);
+          batchOutPath = `${batchOutPath} & ${dlBatchCopy}`;
+        }
+      }
+    } else {
+      const singleDone = sessions.find((s) => s.status === 'done' && s.downloadPath);
+      if (singleDone?.downloadPath) {
+        ui.ok(`Tersalin ke Download HP: ${singleDone.downloadPath}`);
+      }
+    }
+
+    ui.summary(sessions, Date.now() - startedAt, batchOutPath);
   } finally {
     await cleanupAll();
   }
