@@ -1,0 +1,12 @@
+{
+  "mode": "auto",
+  "wgConfigPath": "proton-wg.conf",
+  "proxyServer": "",
+  "proxyUsername": "",
+  "proxyPassword": "",
+  "checkIpOnStart": true,
+  "requireProtonOrVpn": false,
+  "blockWebRtcLeak": true,
+  "disableChromeDoh": true,
+  "disableQuic": false
+}

@@ -24,6 +24,7 @@ if (process.platform === 'android') {
 }
 
 const { chromium } = await import('playwright-core');
+import { initVpnSession } from './vpn.mjs';
 
 const SETTINGS_URL = 'https://payments.google.com/gp/w/u/0/home/settings';
 const HEADLESS = true;
@@ -1182,7 +1183,7 @@ async function cleanupGoogleFamily(page, accountLabel, getPassword, getOtp, getC
   return { removed: removedCount };
 }
 
-async function processAccount(account, index, total, stats) {
+async function processAccount(account, index, total, stats, vpn) {
   const accountStart = Date.now();
   let parsedAccount;
   try {
@@ -1208,20 +1209,36 @@ async function processAccount(account, index, total, stats) {
   ui.spin(`Menyiapkan browser Chromium untuk akun #${index + 1}...`);
 
   const executablePath = resolveChromiumExecutable();
-  const browser = await chromium.launch({
-    executablePath,
-    headless: HEADLESS,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--no-zygote',
-      '--disable-blink-features=AutomationControlled',
-      '--disable-popup-blocking',
-      '--window-size=1280,900',
-    ],
-  });
+  const launchOpts = vpn
+    ? vpn.getLaunchOptions({
+        executablePath,
+        headless: HEADLESS,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          '--no-zygote',
+          '--disable-blink-features=AutomationControlled',
+          '--disable-popup-blocking',
+          '--window-size=1280,900',
+        ],
+      })
+    : {
+        executablePath,
+        headless: HEADLESS,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          '--no-zygote',
+          '--disable-blink-features=AutomationControlled',
+          '--disable-popup-blocking',
+          '--window-size=1280,900',
+        ],
+      };
+  const browser = await chromium.launch(launchOpts);
 
   const context = await browser.newContext({
     locale: BROWSER_LOCALE,
@@ -1230,6 +1247,10 @@ async function processAccount(account, index, total, stats) {
     userAgent:
       'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
   });
+
+  if (vpn) {
+    await vpn.verifyBrowserIp(context);
+  }
 
   await context.addInitScript(() => {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
@@ -1953,16 +1974,23 @@ async function main() {
   };
   const startedAt = Date.now();
 
-  process.on('SIGINT', () => {
+  ui.banner(accounts.length);
+
+  const vpn = await initVpnSession(ui);
+
+  process.on('SIGINT', async () => {
     ui.stopSpin();
     ui.warn('Proses dihentikan oleh pengguna (SIGINT).');
+    await vpn.close();
     process.exit(130);
   });
 
-  ui.banner(accounts.length);
-
-  for (let i = 0; i < accounts.length; i++) {
-    await processAccount(accounts[i], i, accounts.length, stats);
+  try {
+    for (let i = 0; i < accounts.length; i++) {
+      await processAccount(accounts[i], i, accounts.length, stats, vpn);
+    }
+  } finally {
+    await vpn.close();
   }
 
   ui.summary(accounts.length, stats, Date.now() - startedAt);

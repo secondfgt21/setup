@@ -26,6 +26,7 @@ if (process.platform === 'android') {
 }
 
 const { chromium } = await import('playwright-core');
+import { initVpnSession } from './vpn.mjs';
 
 const MUSE_URL = 'https://muse.ai/';
 const HEADLESS = true;
@@ -994,6 +995,8 @@ async function main() {
   const startedAt = Date.now();
   const executablePath = resolveChromiumExecutable();
 
+  const vpn = await initVpnSession(ui);
+
   ui.step('INIT', `Menyiapkan ${botCount} sesi Playwright secara paralel...`);
 
   const launchArgs = [
@@ -1013,7 +1016,9 @@ async function main() {
   const createSession = async (idx) => {
     let ownBrowser = null;
     if (SEPARATE_BROWSER_PER_BOT) {
-      ownBrowser = await chromium.launch({ executablePath, headless: HEADLESS, args: launchArgs });
+      ownBrowser = await chromium.launch(
+        vpn.getLaunchOptions({ executablePath, headless: HEADLESS, args: launchArgs })
+      );
     }
     const targetBrowser = ownBrowser || sharedBrowser;
     const context = await targetBrowser.newContext({
@@ -1041,7 +1046,9 @@ async function main() {
   };
 
   if (!SEPARATE_BROWSER_PER_BOT) {
-    sharedBrowser = await chromium.launch({ executablePath, headless: HEADLESS, args: launchArgs });
+    sharedBrowser = await chromium.launch(
+      vpn.getLaunchOptions({ executablePath, headless: HEADLESS, args: launchArgs })
+    );
   }
 
   const cleanup = async () => {
@@ -1051,6 +1058,7 @@ async function main() {
       await s.ownBrowser?.close().catch(() => {});
     }
     await sharedBrowser?.close().catch(() => {});
+    await vpn.close();
   };
 
   process.on('SIGINT', async () => {
@@ -1064,6 +1072,10 @@ async function main() {
       Array.from({ length: botCount }, (_, idx) => createSession(idx))
     );
     sessions.push(...created);
+
+    if (sessions.length > 0) {
+      await vpn.verifyBrowserIp(sessions[0].context);
+    }
 
     // ------------------------------------------------------------------------
     // STEP 1: Semua Playwright buka muse.ai sampai kolom input email siap
