@@ -5,13 +5,14 @@
   "main": "server.mjs",
   "scripts": {
     "dev": "node server.mjs",
-    "build": "node --check server.mjs && node --check vpn.mjs && node --check device-profile.mjs && node --check bot.mjs && node --check bot1.mjs && node --check bot2.mjs && node --check bot3.mjs",
+    "build": "node --check server.mjs && node --check vpn.mjs && node --check device-profile.mjs && node --check bot.mjs && node --check bot1.mjs && node --check bot2.mjs && node --check bot3.mjs && node --check bot4.mjs",
     "start": "node server.mjs",
-    "lint": "node --check server.mjs && node --check vpn.mjs && node --check device-profile.mjs && node --check bot.mjs && node --check bot1.mjs && node --check bot2.mjs && node --check bot3.mjs",
+    "lint": "node --check server.mjs && node --check vpn.mjs && node --check device-profile.mjs && node --check bot.mjs && node --check bot1.mjs && node --check bot2.mjs && node --check bot3.mjs && node --check bot4.mjs",
     "bot": "node bot.mjs",
     "bot1": "node bot1.mjs",
     "bot2": "node bot2.mjs",
     "bot3": "node bot3.mjs",
+    "bot4": "node bot4.mjs",
     "check-vpn": "node vpn.mjs",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
