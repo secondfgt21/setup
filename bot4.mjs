@@ -457,16 +457,17 @@ function saveSuccessRecord(email, profile, cloneNum) {
 // ============================================================================
 // HELPER CLONE HUB: BUKA & NAVIGASI HALAMAN "< X >"
 // ============================================================================
-function getCloneHubHeaderInfo(nodes, screen) {
-  const titleNode = nodes.find((n) => /^clone hub$/i.test(n.text.trim()) && n.cy < screen.height * 0.22);
+function getCloneHubHeaderInfo(nodes, screen, cloneHubPkg) {
+  const pkgNodes = cloneHubPkg ? nodes.filter((n) => !n.pkg || n.pkg === cloneHubPkg) : nodes;
+  const titleNode = pkgNodes.find((n) => /^clone hub$/i.test(n.text.trim()) && n.cy < screen.height * 0.25);
 
-  const pageCandidates = nodes.filter((n) => {
+  const pageCandidates = pkgNodes.filter((n) => {
     const t = n.text.trim();
     if (!/^\d{1,3}$/.test(t)) return false;
     if (titleNode) {
-      return Math.abs(n.cy - titleNode.cy) <= 75 && n.cx > titleNode.bounds.x2 && n.cx <= screen.width * 0.88;
+      return Math.abs(n.cy - titleNode.cy) <= 90 && n.cx > titleNode.bounds.x2 && n.cx <= screen.width * 0.88;
     }
-    const inHeader = n.cy >= screen.height * 0.045 && n.cy <= screen.height * 0.22 && n.cx >= screen.width * 0.45 && n.cx <= screen.width * 0.88;
+    const inHeader = n.cy >= screen.height * 0.045 && n.cy <= screen.height * 0.24 && n.cx >= screen.width * 0.45 && n.cx <= screen.width * 0.88;
     const inBottomRight = n.cy >= screen.height * 0.78 && n.cx >= screen.width * 0.45;
     return inHeader || inBottomRight;
   });
@@ -475,22 +476,22 @@ function getCloneHubHeaderInfo(nodes, screen) {
   const pageNode = pageCandidates[0];
   const pageNum = Number(pageNode.text.trim());
 
-  const sameRowNodes = nodes.filter(
+  const sameRowNodes = pkgNodes.filter(
     (n) =>
       n !== pageNode &&
-      Math.abs(n.cy - pageNode.cy) <= 55 &&
-      n.w >= 16 &&
-      n.w <= 180 &&
-      n.h >= 16 &&
-      n.h <= 180
+      Math.abs(n.cy - pageNode.cy) <= 65 &&
+      n.w >= 14 &&
+      n.w <= 200 &&
+      n.h >= 14 &&
+      n.h <= 200
   );
 
   const leftCandidates = sameRowNodes
-    .filter((n) => n.cx < pageNode.cx - 12 && pageNode.cx - n.cx <= 180)
+    .filter((n) => n.cx < pageNode.cx - 10 && pageNode.cx - n.cx <= 200)
     .sort((a, b) => (pageNode.cx - a.cx) - (pageNode.cx - b.cx));
 
   const rightCandidates = sameRowNodes
-    .filter((n) => n.cx > pageNode.cx + 12 && n.cx - pageNode.cx <= 180)
+    .filter((n) => n.cx > pageNode.cx + 10 && n.cx - pageNode.cx <= 200)
     .sort((a, b) => (a.cx - pageNode.cx) - (b.cx - pageNode.cx));
 
   const prevBtn =
@@ -507,32 +508,33 @@ function getCloneHubHeaderInfo(nodes, screen) {
   return { pageNum, pageNode, prevBtn, nextBtn };
 }
 
-function findMuseTileInCloneHub(nodes, screen) {
-  const museLabel = nodes.find(
+function findMuseTileInCloneHub(nodes, screen, cloneHubPkg) {
+  const pkgNodes = cloneHubPkg ? nodes.filter((n) => !n.pkg || n.pkg === cloneHubPkg) : nodes;
+  const museLabel = pkgNodes.find(
     (n) =>
       /^muse(\s*\(\d+\))?$/i.test(n.text.trim()) &&
-      n.cy >= screen.height * 0.14 &&
-      n.cy <= screen.height * 0.88
+      n.cy >= screen.height * 0.12 &&
+      n.cy <= screen.height * 0.90
   );
   if (!museLabel) return null;
 
-  const tileContainer = nodes.find(
+  const tileContainer = pkgNodes.find(
     (n) =>
       n !== museLabel &&
       n.w >= 90 &&
       n.w <= screen.width * 0.35 &&
       n.h >= 90 &&
       n.h <= screen.height * 0.25 &&
-      n.bounds.x1 <= museLabel.bounds.x1 + 10 &&
-      n.bounds.x2 >= museLabel.bounds.x2 - 10 &&
-      n.bounds.y1 <= museLabel.bounds.y1 - 30 &&
+      n.bounds.x1 <= museLabel.bounds.x1 + 15 &&
+      n.bounds.x2 >= museLabel.bounds.x2 - 15 &&
+      n.bounds.y1 <= museLabel.bounds.y1 - 25 &&
       n.bounds.y2 >= museLabel.bounds.y2 - 5
   );
 
   const tapX = tileContainer ? tileContainer.cx : museLabel.cx;
   const tapY = tileContainer
     ? Math.round(tileContainer.bounds.y1 + tileContainer.h * 0.42)
-    : Math.max(Math.round(screen.height * 0.18), museLabel.bounds.y1 - 55);
+    : Math.max(Math.round(screen.height * 0.12), museLabel.bounds.y1 - Math.round(screen.height * 0.028));
 
   return {
     label: museLabel.text.trim(),
@@ -542,6 +544,7 @@ function findMuseTileInCloneHub(nodes, screen) {
 }
 
 async function openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen) {
+  ui.sub('Membuka jendela Clone Hub...');
   for (let i = 0; i < 3; i++) {
     try {
       if (cloneHubMainComponent) {
@@ -556,42 +559,70 @@ async function openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen) 
     }
     const ready = await waitForUi(
       driver,
-      (nodes) => Boolean(getCloneHubHeaderInfo(nodes, screen)) || nodes.some((n) => /clone hub/i.test(n.label)),
+      (nodes) =>
+        Boolean(getCloneHubHeaderInfo(nodes, screen, cloneHubPkg)) ||
+        nodes.some((n) => n.pkg === cloneHubPkg && /clone hub/i.test(n.label)),
       7000,
       350
     );
     if (ready) return ready.nodes;
   }
-  throw new Error('Gagal membuka aplikasi Clone Hub.');
+  const shot = captureScreenshot(driver, 'open-clonehub-fail');
+  throw new Error(`Gagal membuka aplikasi Clone Hub.${shot ? ` Screenshot: ${shot}` : ''}`);
 }
 
-async function goToCloneHubPage(driver, screen, targetPage) {
+async function goToCloneHubPage(driver, cloneHubPkg, screen, targetPage) {
+  let verifiedSingleStep = false;
+  let stuckCount = 0;
+  let lastPageNum = -1;
+
   for (let step = 0; step < 30; step++) {
     const nodes = await dumpUiNodes(driver);
-    const nav = getCloneHubHeaderInfo(nodes, screen);
+    const nav = getCloneHubHeaderInfo(nodes, screen, cloneHubPkg);
     if (!nav) {
       await sleep(300);
       continue;
     }
+
+    if (step === 0) {
+      ui.sub(`Posisi halaman Clone Hub saat ini: #${nav.pageNum} -> menuju #${targetPage}`);
+    }
+
     if (nav.pageNum === targetPage) {
       return { pageNum: nav.pageNum, nodes };
     }
 
+    if (nav.pageNum === lastPageNum) {
+      stuckCount += 1;
+      if (stuckCount >= 3) {
+        const shot = captureScreenshot(driver, `nav-stuck-p${targetPage}`);
+        throw new Error(
+          `Halaman Clone Hub macet di #${nav.pageNum} saat menuju #${targetPage}.${shot ? ` Screenshot: ${shot}` : ''}`
+        );
+      }
+    } else {
+      stuckCount = 0;
+      if (lastPageNum !== -1) verifiedSingleStep = true;
+    }
+    lastPageNum = nav.pageNum;
+
     const diff = targetPage - nav.pageNum;
     const btn = diff > 0 ? nav.nextBtn : nav.prevBtn;
     if (!btn) {
-      throw new Error(`Tombol "${diff > 0 ? '>' : '<'}" tidak ditemukan saat menuju halaman ${targetPage}.`);
+      const shot = captureScreenshot(driver, `no-arrow-p${targetPage}`);
+      throw new Error(`Tombol "${diff > 0 ? '>' : '<'}" tidak ditemukan di halaman #${nav.pageNum}.${shot ? ` Screenshot: ${shot}` : ''}`);
     }
 
-    // Jika selisih > 1, tap cepat beruntun maksimal 5x sebelum cek ulang UI agar navigasi kilat
-    const burst = Math.min(Math.abs(diff), 5);
+    // Tap 1x dulu pada percobaan pertama agar yakin arah tombol benar, baru burst cepat
+    const burst = verifiedSingleStep ? Math.min(Math.abs(diff), 5) : 1;
     for (let t = 0; t < burst; t++) {
       tapCoords(driver, btn.cx, btn.cy);
       if (t < burst - 1) await sleep(150);
     }
     await sleep(250);
   }
-  throw new Error(`Timeout berpindah ke halaman Clone Hub #${targetPage}.`);
+  const shot = captureScreenshot(driver, `nav-timeout-p${targetPage}`);
+  throw new Error(`Timeout berpindah ke halaman Clone Hub #${targetPage}.${shot ? ` Screenshot: ${shot}` : ''}`);
 }
 
 // ============================================================================
@@ -600,14 +631,15 @@ async function goToCloneHubPage(driver, screen, targetPage) {
 async function openMuseCloneAndFillEmailUntilOtp(driver, cloneHubPkg, cloneHubMainComponent, screen, clonePage, email, idx, total) {
   ui.step(`EMAIL ${idx + 1}/${total}`, `Buka Muse halaman #${clonePage} -> isi ${email}...`);
   await openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen);
-  const pageState = await goToCloneHubPage(driver, screen, clonePage);
+  const pageState = await goToCloneHubPage(driver, cloneHubPkg, screen, clonePage);
 
-  const museTile = findMuseTileInCloneHub(pageState.nodes, screen);
+  const museTile = findMuseTileInCloneHub(pageState.nodes, screen, cloneHubPkg);
   if (!museTile) {
     const shot = captureScreenshot(driver, `no-muse-page${clonePage}`);
     throw new Error(`Ikon Muse di halaman #${clonePage} tidak ditemukan.${shot ? ` Screenshot: ${shot}` : ''}`);
   }
 
+  ui.sub(`Tap ikon "${museTile.label}" di halaman #${clonePage} (${museTile.cx}, ${museTile.cy})...`);
   tapCoords(driver, museTile.cx, museTile.cy);
   await sleep(1200);
 
@@ -725,12 +757,13 @@ async function completeMuseCloneOtpAndWaitlist(
 ) {
   ui.step(`OTP ${idx + 1}/${total}`, `Buka Muse halaman #${clonePage} -> kirim OTP ${otp} (${email})...`);
   await openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen);
-  const pageState = await goToCloneHubPage(driver, screen, clonePage);
+  const pageState = await goToCloneHubPage(driver, cloneHubPkg, screen, clonePage);
 
-  const museTile = findMuseTileInCloneHub(pageState.nodes, screen);
+  const museTile = findMuseTileInCloneHub(pageState.nodes, screen, cloneHubPkg);
   if (!museTile) {
     throw new Error(`Ikon Muse di halaman #${clonePage} tidak ditemukan.`);
   }
+  ui.sub(`Tap ikon "${museTile.label}" di halaman #${clonePage}...`);
   tapCoords(driver, museTile.cx, museTile.cy);
   await sleep(1000);
 
@@ -928,7 +961,7 @@ async function main() {
   } else {
     emails = emailInput
       .split(/[\s,]+/)
-      .map((e) => e.trim())
+      .map((e) => e.replace(/^[:;.\s]+|[:;\s]+$/g, '').trim())
       .filter((e) => e && e.includes('@'));
   }
 
