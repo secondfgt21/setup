@@ -1054,7 +1054,8 @@ async function extractImageOverlayOcrText(page) {
       const tokens = [];
 
       for (const el of document.querySelectorAll('button, [role="button"]')) {
-        if (el.closest('header, nav, [role="menu"], form[role="search"], [role="search"]')) {
+        // PENTING: JANGAN kecualikan [role="search"] karena kotak pratinjau Google Lens berada di dalamnya!
+        if (el.closest('header, nav, [role="menu"]')) {
           continue;
         }
         const r = el.getBoundingClientRect();
@@ -1063,10 +1064,10 @@ async function extractImageOverlayOcrText(page) {
         const cx = r.left + r.width / 2;
         const cy = r.top + r.height / 2;
         const insideImg =
-          cx >= imgRect.left - 8 &&
-          cx <= imgRect.right + 8 &&
-          cy >= imgRect.top - 8 &&
-          cy <= imgRect.bottom + 8;
+          cx >= imgRect.left - 12 &&
+          cx <= imgRect.right + 12 &&
+          cy >= imgRect.top - 12 &&
+          cy <= imgRect.bottom + 12;
         if (!insideImg) continue;
 
         const label = (el.getAttribute('aria-label') || '').trim();
@@ -1141,24 +1142,11 @@ async function activateTextModeAndExtractDom(page) {
 
   const maxPreviewY = bounds.maxPreviewY;
 
-  // 2. Pastikan Google Lens mendeteksi KESELURUHAN gambar dulu agar muncul tombol "Pilih teks"
+  // 2. Cek apakah tombol "Pilih teks" atau toolbar "Salin" muncul di area pratinjau (strictly y <= maxPreviewY)
   let selectTextBtn = await findButtonInPreviewArea(page, SELECT_TEXT_LABEL_SRC, maxPreviewY);
   let copyBtnInPreview = await findButtonInPreviewArea(page, COPY_TEXT_LABEL_SRC, maxPreviewY);
 
-  if (!selectTextBtn && !copyBtnInPreview && bounds.fullImageBtn) {
-    ui.sub(
-      `Klik ikon pilih keseluruhan gambar (${Math.round(bounds.fullImageBtn.x)}, ${Math.round(bounds.fullImageBtn.y)}) agar muncul "Pilih teks"...`
-    );
-    await page.mouse.click(bounds.fullImageBtn.x, bounds.fullImageBtn.y);
-    for (let w = 0; w < 6; w++) {
-      await page.waitForTimeout(500);
-      selectTextBtn = await findButtonInPreviewArea(page, SELECT_TEXT_LABEL_SRC, maxPreviewY);
-      copyBtnInPreview = await findButtonInPreviewArea(page, COPY_TEXT_LABEL_SRC, maxPreviewY);
-      if (selectTextBtn || copyBtnInPreview) break;
-    }
-  }
-
-  // 3. Klik tombol "Pilih teks" di atas gambar pratinjau agar muncul toolbar "Salin | Dengarkan | Telusuri"
+  // 3. Jika tombol "Pilih teks" terlihat, klik agar muncul toolbar "Salin | Dengarkan | Telusuri"
   if (selectTextBtn) {
     ui.sub(
       `Tombol "${selectTextBtn.label}" ditemukan di pratinjau (${Math.round(selectTextBtn.x)}, ${Math.round(selectTextBtn.y)}), mengklik...`
@@ -1202,9 +1190,18 @@ async function activateTextModeAndExtractDom(page) {
     clipboardText = await readClipboardSafely(page);
   }
 
-  // 6. Fallback aman: seleksi teks & overlay kata OCR langsung di dalam imgBox (TIDAK PERNAH baca Ringkasan AI)
+  // 6. Baca langsung overlay kata OCR di dalam kotak pratinjau gambar (Desktop Lens merender tiap kata di aria-label)
   const selectionText = clipboardText ? '' : await readSelectionText(page);
-  const overlayResult = clipboardText || selectionText ? { text: '' } : await extractImageOverlayOcrText(page);
+  let overlayResult = { hasPreview: true, tokenCount: 0, text: '' };
+  if (!clipboardText && !selectionText) {
+    let lastCount = -1;
+    for (let w = 0; w < 5; w++) {
+      overlayResult = await extractImageOverlayOcrText(page);
+      if (overlayResult.tokenCount > 0 && overlayResult.tokenCount === lastCount) break;
+      lastCount = overlayResult.tokenCount;
+      if (w < 4) await page.waitForTimeout(450);
+    }
+  }
 
   const pick = [clipboardText, selectionText, overlayResult.text]
     .map((t) => stripSearchResultNoise(cleanLensText(t)))
@@ -1212,7 +1209,7 @@ async function activateTextModeAndExtractDom(page) {
   const finalText = pick || '';
 
   if (finalText && !clipboardText && overlayResult.text) {
-    ui.sub(`Teks OCR diambil dari overlay pratinjau gambar (${overlayResult.tokenCount} token).`);
+    ui.sub(`Teks OCR diambil langsung dari overlay pratinjau gambar (${overlayResult.tokenCount} token).`);
   }
 
   if (!finalText) {
