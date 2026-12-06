@@ -753,8 +753,8 @@ async function clickPreviewTextActionButton(page) {
     }
   }
 
-  // Prioritas 2: Cari kotak pratinjau gambar di bagian atas (y < 320), lalu ambil tombol pertama
-  // dari 2 tombol aksi sejajar di pojok kanan bawah kotak gambar (kiri = Select text, kanan = Translate)
+  // Prioritas 2: Cari elemen gambar pratinjau utama di bagian atas halaman (width/height > 80px, top < 350),
+  // lalu cari tombol ikon di dekat sudut kanan bawah atau di dalam wrapper/parent gambar tersebut.
   const previewPoint = await page
     .evaluate(() => {
       const isVisible = (el) => {
@@ -764,20 +764,19 @@ async function clickPreviewTextActionButton(page) {
           return false;
         }
         const rect = el.getBoundingClientRect();
-        return rect.width >= 14 && rect.height >= 14;
+        return rect.width >= 10 && rect.height >= 10;
       };
 
-      // Temukan gambar pratinjau utama di area atas (y < 320)
+      // 1. Cari gambar pratinjau utama di area atas (width > 80, height > 80, top < 350)
       const topImages = Array.from(document.querySelectorAll('img'))
         .filter((img) => {
           if (!isVisible(img)) return false;
           const r = img.getBoundingClientRect();
           return (
-            r.top >= 45 &&
-            r.top < 320 &&
-            r.width >= 60 &&
-            r.height >= 60 &&
-            !img.closest('header, nav, [role="menu"], a[href]')
+            r.top < 350 &&
+            r.width > 80 &&
+            r.height > 80 &&
+            !img.closest('header, nav, [role="menu"]')
           );
         })
         .sort((a, b) => {
@@ -786,111 +785,141 @@ async function clickPreviewTextActionButton(page) {
           return rb.width * rb.height - ra.width * ra.height;
         });
 
-      const previewRect = topImages[0] ? topImages[0].getBoundingClientRect() : null;
+      const previewImg = topImages[0] || null;
+      const previewRect = previewImg ? previewImg.getBoundingClientRect() : null;
+      const imgBox = previewRect
+        ? {
+            x: previewRect.left,
+            y: previewRect.top,
+            width: previewRect.width,
+            height: previewRect.height,
+            left: previewRect.left,
+            top: previewRect.top,
+            right: previewRect.right,
+            bottom: previewRect.bottom,
+          }
+        : null;
+
+      // Kumpulkan wrapper/parent dari previewImg (maks 5 level yang tidak selebar seluruh layar)
+      const imgWrappers = [];
+      if (previewImg) {
+        let cur = previewImg.parentElement;
+        for (let depth = 0; depth < 5 && cur && cur !== document.body; depth++) {
+          const wr = cur.getBoundingClientRect();
+          if (wr.width < window.innerWidth * 0.9 && wr.height < window.innerHeight * 0.85) {
+            imgWrappers.push(cur);
+          }
+          cur = cur.parentElement;
+        }
+      }
 
       const excludedLabelRe =
         /^(semua|all|gambar|images|video|videos|belanja|shopping|berita|news|lainnya|more|sign in|masuk|telusuri|search|close|tutup|menu|google apps|aplikasi google)$/i;
 
-      const allUpperButtons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(
-        (el) => {
-          if (!isVisible(el)) return false;
-          if ((el.getAttribute('role') || '').toLowerCase() === 'tab') return false;
-          if (el.closest('header, nav, form[role="search"], [role="search"], [role="menu"]')) {
-            return false;
-          }
-          const label = (
-            el.getAttribute('aria-label') ||
+      // 2. Cari semua elemen interaktif berukuran ikon (width <= 64, height <= 64) di area atas (top < 360)
+      const iconButtons = Array.from(
+        document.querySelectorAll('button, [role="button"], a[role="button"]')
+      ).filter((el) => {
+        if (!isVisible(el)) return false;
+        if ((el.getAttribute('role') || '').toLowerCase() === 'tab') return false;
+        if (el.closest('header, nav, form[role="search"], [role="search"], [role="menu"]')) {
+          return false;
+        }
+        const r = el.getBoundingClientRect();
+        if (!(r.top < 360 && r.width <= 64 && r.height <= 64)) return false;
+
+        const label = (
+          el.getAttribute('aria-label') ||
+          el.getAttribute('title') ||
+          el.getAttribute('data-tooltip') ||
+          el.innerText ||
+          ''
+        )
+          .trim()
+          .toLowerCase();
+        if (label && excludedLabelRe.test(label)) return false;
+        return true;
+      });
+
+      if (imgBox) {
+        // Kandidat di dekat pojok kanan bawah kotak gambar pratinjau atau di dalam wrapper/parent gambar
+        const cornerCandidates = iconButtons
+          .filter((el) => {
+            const r = el.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const nearBottomRight =
+              cx >= imgBox.left + imgBox.width * 0.3 &&
+              cx <= imgBox.right + 48 &&
+              cy >= imgBox.top + imgBox.height * 0.4 &&
+              cy <= imgBox.bottom + 48;
+            const inWrapper = imgWrappers.some((w) => w.contains(el));
+            return nearBottomRight || (inWrapper && cy >= imgBox.top + imgBox.height * 0.35);
+          })
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            return {
+              x: r.left + r.width / 2,
+              y: r.top + r.height / 2,
+              label: (
+                el.getAttribute('aria-label') ||
+                el.getAttribute('title') ||
+                el.getAttribute('data-tooltip') ||
+                el.innerText ||
+                ''
+              ).trim(),
+            };
+          })
+          // Urutkan dari kiri ke kanan (a.x - b.x): ikon kiri = Pilih teks / OCR, ikon kanan = Terjemahkan
+          .sort((a, b) => a.x - b.x);
+
+        if (cornerCandidates.length > 0) {
+          // Jika ada 2+ ikon sejajar, ambil yang paling kiri (atau tepat di kiri tombol Terjemahkan)
+          const translateIdx = cornerCandidates.findIndex((c) =>
+            /terjemahkan|translate/i.test(c.label)
+          );
+          const target =
+            translateIdx > 0 ? cornerCandidates[translateIdx - 1] : cornerCandidates[0];
+          return { x: target.x, y: target.y, source: 'corner-icon', label: target.label };
+        }
+
+        // Fallback koordinat langsung pada pojok kanan bawah area pratinjau gambar
+        return {
+          x: imgBox.x + imgBox.width - 52,
+          y: imgBox.y + imgBox.height - 20,
+          source: 'imgBox-fallback',
+          label: '',
+        };
+      }
+
+      // Prioritas 3: Jika imgBox tidak terdeteksi, cari tombol ikon di sebelah kiri tombol Terjemahkan pada y < 360
+      const translateBtn = iconButtons.find((el) =>
+        /terjemahkan|translate/i.test(
+          el.getAttribute('aria-label') ||
+            el.getAttribute('title') ||
             el.getAttribute('data-tooltip') ||
             el.innerText ||
             ''
-          )
-            .trim()
-            .toLowerCase();
-          if (label && excludedLabelRe.test(label)) return false;
-          const r = el.getBoundingClientRect();
-          return r.top >= 45 && r.top < 340 && r.width <= 180 && r.height <= 90;
-        }
-      );
-
-      if (previewRect) {
-        // Tombol-tombol yang berada di dalam atau menempel pada pojok kanan bawah kotak pratinjau gambar
-        const inPreviewCorner = allUpperButtons.filter((el) => {
-          const r = el.getBoundingClientRect();
-          const cx = r.left + r.width / 2;
-          const cy = r.top + r.height / 2;
-          return (
-            cx >= previewRect.left + previewRect.width * 0.25 &&
-            cx <= previewRect.right + 28 &&
-            cy >= previewRect.top + previewRect.height * 0.45 &&
-            cy <= previewRect.bottom + 28
-          );
-        });
-
-        // Cari pasangan 2 tombol sejajar horizontal di pojok kanan bawah gambar
-        if (inPreviewCorner.length >= 2) {
-          inPreviewCorner.sort((a, b) => {
-            const ra = a.getBoundingClientRect();
-            const rb = b.getBoundingClientRect();
-            const dy = Math.round(rb.bottom - ra.bottom);
-            if (Math.abs(dy) > 20) return dy;
-            return ra.left - rb.left; // Kiri ke kanan: tombol pertama = Select text
-          });
-
-          const bottomY = inPreviewCorner[0].getBoundingClientRect().top + inPreviewCorner[0].getBoundingClientRect().height / 2;
-          const rowButtons = inPreviewCorner
-            .filter((el) => {
-              const r = el.getBoundingClientRect();
-              return Math.abs(r.top + r.height / 2 - bottomY) <= 24;
-            })
-            .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-
-          // Jika ada tombol Terjemahkan/Translate di baris tersebut, ambil tombol tepat di sebelah kirinya
-          const translateIdx = rowButtons.findIndex((el) =>
-            /terjemahkan|translate/i.test(
-              el.getAttribute('aria-label') || el.getAttribute('data-tooltip') || el.innerText || ''
-            )
-          );
-          const targetBtn =
-            translateIdx > 0 ? rowButtons[translateIdx - 1] : rowButtons[0];
-
-          const best = targetBtn.getBoundingClientRect();
-          return { x: best.left + best.width / 2, y: best.top + best.height / 2 };
-        }
-
-        if (inPreviewCorner.length === 1) {
-          const label = (
-            inPreviewCorner[0].getAttribute('aria-label') ||
-            inPreviewCorner[0].getAttribute('data-tooltip') ||
-            inPreviewCorner[0].innerText ||
-            ''
-          ).toLowerCase();
-          if (!/terjemahkan|translate/.test(label)) {
-            const best = inPreviewCorner[0].getBoundingClientRect();
-            return { x: best.left + best.width / 2, y: best.top + best.height / 2 };
-          }
-        }
-      }
-
-      // Prioritas 3: Fallback umum tombol di sebelah kiri tombol Terjemahkan pada y < 320
-      const translateBtn = allUpperButtons.find((el) =>
-        /terjemahkan|translate/i.test(
-          el.getAttribute('aria-label') || el.getAttribute('data-tooltip') || el.innerText || ''
         )
       );
-      const trRect = translateBtn ? translateBtn.getBoundingClientRect() : null;
-      const leftOfTranslate = allUpperButtons
-        .filter((el) => {
-          if (el === translateBtn) return false;
-          const r = el.getBoundingClientRect();
-          if (r.top >= 320) return false;
-          if (!trRect) return true;
-          return r.right <= trRect.left + 16 && Math.abs(r.top - trRect.top) <= 60;
-        })
-        .sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+      if (translateBtn) {
+        const trRect = translateBtn.getBoundingClientRect();
+        const leftOfTranslate = iconButtons
+          .filter((el) => {
+            if (el === translateBtn) return false;
+            const r = el.getBoundingClientRect();
+            return r.right <= trRect.left + 16 && Math.abs(r.top - trRect.top) <= 60;
+          })
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          })
+          .sort((a, b) => a.x - b.x);
 
-      if (leftOfTranslate.length > 0) {
-        const best = leftOfTranslate[0].getBoundingClientRect();
-        return { x: best.left + best.width / 2, y: best.top + best.height / 2 };
+        if (leftOfTranslate.length > 0) {
+          const target = leftOfTranslate[0];
+          return { x: target.x, y: target.y, source: 'left-of-translate', label: '' };
+        }
       }
 
       return null;
@@ -900,7 +929,7 @@ async function clickPreviewTextActionButton(page) {
   if (previewPoint) {
     await page.mouse.click(previewPoint.x, previewPoint.y);
     ui.sub(
-      `Tombol Select text di pojok kotak pratinjau diklik (${Math.round(previewPoint.x)}, ${Math.round(previewPoint.y)}).`
+      `Tombol Select text di pojok kotak pratinjau diklik (${Math.round(previewPoint.x)}, ${Math.round(previewPoint.y)}) [${previewPoint.source}${previewPoint.label ? `: ${previewPoint.label}` : ''}].`
     );
     return true;
   }
@@ -977,7 +1006,19 @@ async function activateTextModeAndExtractDom(page) {
     await page.waitForTimeout(1500);
   }
 
-  // 2. Klik tombol "Select text" / "Pilih teks" di pojok kanan bawah kotak pratinjau gambar
+  // Snapshot teks yang sudah ada sebelum klik tombol ikon agar node teks baru yang muncul setelah klik bisa terdeteksi
+  const beforeTexts = await page
+    .evaluate(() => {
+      const seen = new Set();
+      for (const el of document.querySelectorAll('div, span, p')) {
+        const t = (el.innerText || '').trim();
+        if (t && t.length <= 500) seen.add(t);
+      }
+      return Array.from(seen);
+    })
+    .catch(() => []);
+
+  // 2. Klik tombol ikon "Select text" / "Pilih teks" di pojok kanan bawah kotak pratinjau gambar
   await clickPreviewTextActionButton(page);
   await page.waitForTimeout(2000);
 
@@ -1033,7 +1074,9 @@ async function activateTextModeAndExtractDom(page) {
 
   for (const scope of scopes) {
     try {
-      const text = await scope.evaluate(() => {
+      const text = await scope.evaluate((initialTexts) => {
+        const beforeSet = new Set(Array.isArray(initialTexts) ? initialTexts : []);
+
         const isHidden = (el) => {
           if (!el) return true;
           const style = window.getComputedStyle(el);
@@ -1057,7 +1100,7 @@ async function activateTextModeAndExtractDom(page) {
             }
             cur = cur.parentElement;
           }
-          const txt = (el?.innerText || el?.textContent || '');
+          const txt = el?.innerText || el?.textContent || '';
           return /\bgmail\b/i.test(txt) && /\byoutube\b/i.test(txt);
         };
 
@@ -1169,7 +1212,7 @@ async function activateTextModeAndExtractDom(page) {
           }
         }
 
-        // Prioritas B: Node OCR eksplisit ([data-text], textbox/contenteditable OCR), bukan hasil visual search di bawah
+        // Prioritas B: Node OCR eksplisit ([data-text], textbox/contenteditable OCR)
         const ocrNodes = Array.from(
           document.querySelectorAll(
             '[data-text], [aria-label*="text" i][role="textbox"], [aria-label*="teks" i][role="textbox"], [contenteditable="true"]'
@@ -1198,8 +1241,30 @@ async function activateTextModeAndExtractDom(page) {
           }
         }
 
+        // Prioritas C: Node teks baru (layer overlay teks gambar / panel dinamis) yang baru muncul setelah klik
+        const newNodes = Array.from(document.querySelectorAll('div, span, p')).filter((el) => {
+          if (isHidden(el)) return false;
+          if (el.closest(excludedAncestors) || el.closest('a[href]')) return false;
+          if (isGoogleAppsNoise(el)) return false;
+          if (el.children.length > 0) return false;
+          const t = (el.innerText || '').trim();
+          if (!t || t.length > 500) return false;
+          if (uiNoiseExact.has(t.toLowerCase())) return false;
+          return !beforeSet.has(t);
+        });
+
+        if (newNodes.length > 0) {
+          const newText = newNodes
+            .map((el) => (el.innerText || '').trim())
+            .filter(Boolean)
+            .join('\n');
+          if (newText.trim() && !(/\bgmail\b/i.test(newText) && /\byoutube\b/i.test(newText))) {
+            return newText;
+          }
+        }
+
         return '';
-      });
+      }, beforeTexts);
 
       if (text && text.trim()) {
         collected.push(text.trim());
@@ -1212,11 +1277,48 @@ async function activateTextModeAndExtractDom(page) {
   const cleanedClipboard = cleanLensText(clipboardText);
   const cleanedDom = cleanLensText(collected.join('\n'));
 
-  if (cleanedClipboard && (!cleanedDom || cleanedClipboard.length >= cleanedDom.length * 0.5)) {
-    return cleanedClipboard;
+  const finalText =
+    cleanedClipboard && (!cleanedDom || cleanedClipboard.length >= cleanedDom.length * 0.5)
+      ? cleanedClipboard
+      : cleanedDom || cleanedClipboard;
+
+  // 6. Jika hasil teks masih kosong (0 karakter), simpan screenshot & cetak daftar tombol di y < 360 untuk pelacakan
+  if (!finalText) {
+    const debugShotPath = path.resolve(process.cwd(), 'last-error-lens.png');
+    await page.screenshot({ path: debugShotPath, fullPage: false }).catch(() => {});
+    ui.warn(`Hasil OCR masih 0 karakter. Screenshot disimpan ke ${debugShotPath}`);
+
+    const upperButtonsInfo = await page
+      .evaluate(() => {
+        return Array.from(
+          document.querySelectorAll('button, [role="button"], a[role="button"]')
+        )
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            return {
+              ariaLabel: el.getAttribute('aria-label') || '',
+              title: el.getAttribute('title') || '',
+              dataVed: el.getAttribute('data-ved') || '',
+              x: Math.round(r.left + r.width / 2),
+              y: Math.round(r.top + r.height / 2),
+              w: Math.round(r.width),
+              h: Math.round(r.height),
+              top: r.top,
+            };
+          })
+          .filter((b) => b.w > 0 && b.h > 0 && b.top < 360);
+      })
+      .catch(() => []);
+
+    ui.warn(`Daftar tombol di area y < 360 (${upperButtonsInfo.length} ditemukan):`);
+    for (const btn of upperButtonsInfo) {
+      ui.sub(
+        `  - x=${btn.x}, y=${btn.y} (${btn.w}x${btn.h}) | aria-label="${btn.ariaLabel}" | title="${btn.title}" | data-ved="${btn.dataVed}"`
+      );
+    }
   }
 
-  return cleanedDom || cleanedClipboard;
+  return finalText;
 }
 
 async function processSingleImage(page, filePath) {
