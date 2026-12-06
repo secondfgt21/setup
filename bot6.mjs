@@ -785,7 +785,7 @@ async function getLensPreviewBounds(page) {
         if (!isVisible(el)) return false;
         const r = el.getBoundingClientRect();
         const cy = r.top + r.height / 2;
-        return cy >= ir.top && cy <= maxPreviewY && r.width <= 64 && r.height <= 64;
+        return cy >= ir.top && cy <= maxPreviewY && r.width <= 220 && r.height <= 64;
       });
 
       const translateBtn = previewButtons.find((el) => {
@@ -800,15 +800,19 @@ async function getLensPreviewBounds(page) {
 
       if (translateBtn) {
         const tr = translateBtn.getBoundingClientRect();
-        const trCx = tr.left + tr.width / 2;
         const trCy = tr.top + tr.height / 2;
         const rightSibling = previewButtons
           .filter((el) => {
             if (el === translateBtn) return false;
             const r = el.getBoundingClientRect();
-            const cx = r.left + r.width / 2;
             const cy = r.top + r.height / 2;
-            return Math.abs(cy - trCy) <= 20 && cx > trCx + 10 && cx <= trCx + 95;
+            return (
+              r.width <= 64 &&
+              r.height <= 64 &&
+              Math.abs(cy - trCy) <= 20 &&
+              r.left >= tr.right - 6 &&
+              r.left <= tr.right + 60
+            );
           })
           .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)[0];
 
@@ -1050,45 +1054,63 @@ async function extractImageOverlayOcrText(page) {
 
       if (!previewImg) return { hasPreview: false, tokens: [] };
 
-      const imgRect = previewImg.getBoundingClientRect();
-      const tokens = [];
+      const collectFromRect = (rect, requireOcrVed = false) => {
+        const list = [];
+        for (const el of document.querySelectorAll('button, [role="button"]')) {
+          // PENTING: JANGAN kecualikan [role="search"] karena kotak pratinjau Google Lens berada di dalamnya!
+          if (el.closest('header, nav, [role="menu"]')) {
+            continue;
+          }
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
 
-      for (const el of document.querySelectorAll('button, [role="button"]')) {
-        // PENTING: JANGAN kecualikan [role="search"] karena kotak pratinjau Google Lens berada di dalamnya!
-        if (el.closest('header, nav, [role="menu"]')) {
-          continue;
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const inside =
+            cx >= rect.left - 16 &&
+            cx <= rect.right + 16 &&
+            cy >= rect.top - 16 &&
+            cy <= rect.bottom + 16;
+          if (!inside) continue;
+
+          const label = (el.getAttribute('aria-label') || '').trim();
+          const visibleText = (el.innerText || '').trim();
+          if (!label || visibleText) continue;
+          if (uiNoiseRe.test(label)) continue;
+          if (/^(tutup dialog|close dialog|tanyakan tentang|ask about)/i.test(label)) continue;
+
+          if (requireOcrVed) {
+            const ved = el.getAttribute('data-ved') || '';
+            if (!ved.startsWith('0CA') || r.height > 60) continue;
+          }
+
+          list.push({
+            text: label,
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            cx,
+            cy,
+            w: r.width,
+            h: r.height,
+          });
         }
-        const r = el.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) continue;
+        return list;
+      };
 
-        const cx = r.left + r.width / 2;
-        const cy = r.top + r.height / 2;
-        const insideImg =
-          cx >= imgRect.left - 12 &&
-          cx <= imgRect.right + 12 &&
-          cy >= imgRect.top - 12 &&
-          cy <= imgRect.bottom + 12;
-        if (!insideImg) continue;
+      const imgRect = previewImg ? previewImg.getBoundingClientRect() : null;
+      let tokens = imgRect ? collectFromRect(imgRect, false) : [];
 
-        const label = (el.getAttribute('aria-label') || '').trim();
-        const visibleText = (el.innerText || '').trim();
-        if (!label || visibleText) continue;
-        if (uiNoiseRe.test(label)) continue;
-
-        tokens.push({
-          text: label,
-          left: r.left,
-          right: r.right,
-          top: r.top,
-          bottom: r.bottom,
-          cx,
-          cy,
-          w: r.width,
-          h: r.height,
-        });
+      // Fallback bila pratinjau di-zoom/expand (elemen img berubah ukuran/tag): ambil token OCR (data-ved^="0CA") di area viewer Lens
+      if (tokens.length === 0) {
+        tokens = collectFromRect(
+          { left: 220, right: 1050, top: 75, bottom: 760 },
+          true
+        );
       }
 
-      return { hasPreview: true, tokens };
+      return { hasPreview: Boolean(previewImg), tokens };
     }, OVERLAY_UI_NOISE_RE.source)
     .catch(() => ({ hasPreview: false, tokens: [] }));
 
@@ -1142,9 +1164,29 @@ async function activateTextModeAndExtractDom(page) {
 
   const maxPreviewY = bounds.maxPreviewY;
 
-  // 2. Cek apakah tombol "Pilih teks" atau toolbar "Salin" muncul di area pratinjau (strictly y <= maxPreviewY)
+  // 2. Cek apakah "Pilih teks", "Salin", atau overlay token OCR sudah muncul di pratinjau
   let selectTextBtn = await findButtonInPreviewArea(page, SELECT_TEXT_LABEL_SRC, maxPreviewY);
   let copyBtnInPreview = await findButtonInPreviewArea(page, COPY_TEXT_LABEL_SRC, maxPreviewY);
+  let overlayResult = await extractImageOverlayOcrText(page);
+
+  // Jika belum ada tombol "Pilih teks" DAN belum ada overlay OCR sama sekali, klik ikon bulat di sebelah kanan
+  // "Terjemahkan gambar" (fullImageBtn) agar Google Lens mendeteksi keseluruhan gambar & memuat overlay OCR!
+  if (!selectTextBtn && !copyBtnInPreview && overlayResult.tokenCount === 0 && bounds.fullImageBtn) {
+    ui.sub(
+      `Klik ikon pilih keseluruhan gambar (${Math.round(bounds.fullImageBtn.x)}, ${Math.round(bounds.fullImageBtn.y)}) untuk memicu deteksi OCR...`
+    );
+    await page.mouse.click(bounds.fullImageBtn.x, bounds.fullImageBtn.y);
+    let lastCount = -1;
+    for (let w = 0; w < 8; w++) {
+      await page.waitForTimeout(500);
+      selectTextBtn = await findButtonInPreviewArea(page, SELECT_TEXT_LABEL_SRC, maxPreviewY);
+      copyBtnInPreview = await findButtonInPreviewArea(page, COPY_TEXT_LABEL_SRC, maxPreviewY);
+      overlayResult = await extractImageOverlayOcrText(page);
+      if (selectTextBtn || copyBtnInPreview) break;
+      if (overlayResult.tokenCount > 0 && overlayResult.tokenCount === lastCount) break;
+      lastCount = overlayResult.tokenCount;
+    }
+  }
 
   // 3. Jika tombol "Pilih teks" terlihat, klik agar muncul toolbar "Salin | Dengarkan | Telusuri"
   if (selectTextBtn) {
@@ -1192,15 +1234,8 @@ async function activateTextModeAndExtractDom(page) {
 
   // 6. Baca langsung overlay kata OCR di dalam kotak pratinjau gambar (Desktop Lens merender tiap kata di aria-label)
   const selectionText = clipboardText ? '' : await readSelectionText(page);
-  let overlayResult = { hasPreview: true, tokenCount: 0, text: '' };
-  if (!clipboardText && !selectionText) {
-    let lastCount = -1;
-    for (let w = 0; w < 5; w++) {
-      overlayResult = await extractImageOverlayOcrText(page);
-      if (overlayResult.tokenCount > 0 && overlayResult.tokenCount === lastCount) break;
-      lastCount = overlayResult.tokenCount;
-      if (w < 4) await page.waitForTimeout(450);
-    }
+  if (!clipboardText && !selectionText && overlayResult.tokenCount === 0) {
+    overlayResult = await extractImageOverlayOcrText(page);
   }
 
   const pick = [clipboardText, selectionText, overlayResult.text]
