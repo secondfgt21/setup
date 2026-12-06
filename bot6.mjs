@@ -7,7 +7,7 @@
  * - Persistent session di ./profiles/lens-session
  * - Natural sort gambar di ./input-komik (gambar-1.jpg .. gambar 50.jpg)
  * - Alur upload Google Lens desktop: input[type="file"] + fallback filechooser ("Upload a file" / "Unggah file")
- * - Ekstraksi teks langsung dari DOM (tanpa navigator.clipboard) + pembersihan UI Lens
+ * - Ekstraksi teks OCR dari DOM & clipboard context (tombol Pilih teks / Salin teks) + pembersihan UI Lens
  * - Simpan per halaman ke ./output-komik/halaman-01.txt, gabungan ke ./output-komik/semua-teks.txt,
  *   dan checkpoint resume otomatis di ./output-komik/progress.json
  * - Retry maksimal 2x per gambar, screenshot error ke ./last-error-lens.png sebelum retry, jeda acak 3-6 detik
@@ -308,13 +308,27 @@ function rebuildMergedOutput(outputDir, mergedPath, imageFiles, progress) {
 // ============================================================================
 const LENS_UI_EXACT_LINES = new Set([
   'select all',
+  'select text',
   'listen',
   'translate',
   'search',
+  'all',
+  'images',
+  'videos',
+  'video',
+  'shopping',
+  'news',
+  'more',
   'pilih semua',
+  'pilih teks',
   'dengarkan',
   'terjemahkan',
   'telusuri',
+  'semua',
+  'gambar',
+  'belanja',
+  'berita',
+  'lainnya',
   'copy text',
   'copy',
   'salin teks',
@@ -322,8 +336,16 @@ const LENS_UI_EXACT_LINES = new Set([
   'text',
   'teks',
   'homework',
+  'ai overview',
+  'ringkasan ai',
   'visual matches',
+  'kecocokan visual',
   'about this image',
+  'tentang gambar ini',
+  'add to your search',
+  'tambahkan ke pencarian anda',
+  'related searches',
+  'penelusuran terkait',
   'send feedback',
   'kirim masukan',
   'google lens',
@@ -647,14 +669,168 @@ async function openLensDesktopAndUpload(page, filePath) {
   );
 }
 
+async function clickPreviewTextActionButton(page) {
+  // Prioritas 1: Selector label/tooltip tombol aksi teks di area pratinjau gambar atas
+  const primarySelector =
+    '[aria-label*="Pilih teks" i], [aria-label*="Select text" i], [aria-label*="Salin teks" i], [aria-label*="Copy text" i], [data-tooltip*="teks" i], [data-tooltip*="text" i]';
+
+  const scopes = [page, ...page.frames()];
+  for (const scope of scopes) {
+    try {
+      const list = scope.locator(primarySelector);
+      const count = Math.min(await list.count(), 25);
+      for (let i = 0; i < count; i++) {
+        const loc = list.nth(i);
+        const visible = await loc.isVisible().catch(() => false);
+        if (!visible) continue;
+
+        const isExcluded = await loc
+          .evaluate((el) => {
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'input' || tag === 'textarea') return true;
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            if (role === 'textbox' || role === 'combobox') return true;
+            const label = (
+              el.getAttribute('aria-label') ||
+              el.getAttribute('data-tooltip') ||
+              el.innerText ||
+              ''
+            ).toLowerCase();
+            if (/terjemahkan|translate|suara|voice|dengan gambar|by image/.test(label)) {
+              return true;
+            }
+            return false;
+          })
+          .catch(() => true);
+        if (isExcluded) continue;
+
+        await loc.click({ timeout: 5000 }).catch(async () => {
+          await loc.evaluate((el) => el.click());
+        });
+        ui.sub('Tombol aksi teks ("Pilih teks / Select text") diklik via selector label.');
+        return true;
+      }
+    } catch {
+      // Ignore detached frames
+    }
+  }
+
+  // Prioritas 2: Fallback koordinat di kotak pratinjau gambar bagian atas (y < 300, di sebelah kiri tombol Terjemahkan)
+  const fallbackPoint = await page
+    .evaluate(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width >= 14 && rect.height >= 14;
+      };
+
+      const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter((el) => {
+        if (!isVisible(el)) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.top >= 50 && rect.top < 300 && rect.width <= 240 && rect.height <= 90;
+      });
+
+      const translateBtn =
+        buttons.find((el) => {
+          const txt = (
+            el.getAttribute('aria-label') ||
+            el.getAttribute('data-tooltip') ||
+            el.innerText ||
+            ''
+          ).trim();
+          return /terjemahkan|translate/i.test(txt) && (el.getAttribute('role') || '') !== 'tab';
+        }) ||
+        buttons.find((el) => {
+          const txt = (
+            el.getAttribute('aria-label') ||
+            el.getAttribute('data-tooltip') ||
+            el.innerText ||
+            ''
+          ).trim();
+          return /terjemahkan|translate/i.test(txt);
+        });
+
+      const trRect = translateBtn ? translateBtn.getBoundingClientRect() : null;
+
+      const excludedLabelRe =
+        /^(semua|all|gambar|images|video|videos|belanja|shopping|berita|news|lainnya|more|sign in|masuk|telusuri|search|close|tutup|menu|google apps|aplikasi google|terjemahkan|translate)$/i;
+
+      const previewCandidates = buttons.filter((el) => {
+        if (el === translateBtn) return false;
+        if ((el.getAttribute('role') || '').toLowerCase() === 'tab') return false;
+        const label = (
+          el.getAttribute('aria-label') ||
+          el.getAttribute('data-tooltip') ||
+          el.innerText ||
+          ''
+        )
+          .trim()
+          .toLowerCase();
+        if (label && excludedLabelRe.test(label)) return false;
+        if (el.closest('form[role="search"], [role="search"]')) return false;
+
+        const r = el.getBoundingClientRect();
+        if (trRect) {
+          return r.right <= trRect.left + 16 && Math.abs(r.top - trRect.top) < 120;
+        }
+        return true;
+      });
+
+      if (previewCandidates.length > 0) {
+        previewCandidates.sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          if (trRect) {
+            return rb.right - ra.right;
+          }
+          return rb.bottom + rb.right - (ra.bottom + ra.right);
+        });
+
+        const best = previewCandidates[0].getBoundingClientRect();
+        return { x: best.left + best.width / 2, y: best.top + best.height / 2 };
+      }
+
+      return null;
+    })
+    .catch(() => null);
+
+  if (fallbackPoint) {
+    await page.mouse.click(fallbackPoint.x, fallbackPoint.y);
+    ui.sub(
+      `Tombol aksi teks pratinjau diklik via posisi fallback (${Math.round(fallbackPoint.x)}, ${Math.round(fallbackPoint.y)}).`
+    );
+    return true;
+  }
+
+  return false;
+}
+
+async function readClipboardSafely(page) {
+  try {
+    const clip = await page.evaluate(async () => {
+      if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+        return '';
+      }
+      return await navigator.clipboard.readText();
+    });
+    return String(clip || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 async function activateTextModeAndExtractDom(page) {
   if (!/\/search\b/i.test(page.url())) {
     throw new Error(`Bukan halaman hasil pencarian Lens (${page.url()}).`);
   }
 
-  // 1. Tunggu tab "Text" / "Teks" muncul pada halaman hasil Lens (/search)
-  let textTabFound = null;
-  for (let w = 0; w < 25; w++) {
+  // 1. Tunggu pratinjau gambar atas atau tab "Semua" / "All" muncul pada halaman hasil Lens (/search)
+  // Tanpa mewajibkan tab "Text" / "Teks" (yang sudah dihapus di UI Lens terbaru).
+  for (let w = 0; w < 20; w++) {
     const blocked = await page
       .getByText(/unusual traffic|captcha|not a robot|bukan robot/i)
       .first()
@@ -664,54 +840,49 @@ async function activateTextModeAndExtractDom(page) {
       throw new Error('Google menampilkan verifikasi CAPTCHA / unusual traffic.');
     }
 
-    textTabFound = await findVisibleInFrames(page, (scope) =>
-      scope.locator('[role="tab"], button, a, [role="button"], [role="radio"]').filter({
-        hasText: /^\s*(text|teks)\s*$/i,
+    const ready = await page
+      .evaluate(() => {
+        const tabsOrActions = Array.from(
+          document.querySelectorAll('[role="tab"], button, [role="button"], a')
+        ).some((el) => {
+          const rect = el.getBoundingClientRect();
+          if (rect.width === 0 || rect.height === 0) return false;
+          const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
+          return /^(semua|all|gambar|images|terjemahkan|translate|pilih teks|select text)$/i.test(txt);
+        });
+        const previewImg = Array.from(document.querySelectorAll('img')).some((img) => {
+          const rect = img.getBoundingClientRect();
+          return img.complete && rect.width >= 60 && rect.height >= 60 && rect.top < 360;
+        });
+        return tabsOrActions || previewImg;
       })
-    );
-    if (textTabFound) break;
-
-    await page.waitForTimeout(800);
-  }
-
-  if (!textTabFound) {
-    throw new Error('Tab "Text / Teks" tidak ditemukan di halaman hasil Google Lens.');
-  }
-
-  // 2. Pastikan tab Text / Teks benar-benar diklik dan aktif
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const selected = await textTabFound.locator
-      .evaluate(
-        (el) =>
-          el.getAttribute('aria-selected') === 'true' ||
-          el.getAttribute('aria-pressed') === 'true' ||
-          el.getAttribute('aria-checked') === 'true'
-      )
       .catch(() => false);
 
-    if (selected) break;
+    if (ready) break;
+    await page.waitForTimeout(700);
+  }
 
-    await textTabFound.locator.click({ timeout: 5000 }).catch(async () => {
-      await textTabFound.locator.evaluate((el) => el.click());
+  // Tunggu 2-3 detik agar pratinjau gambar & tombol aksi pojok kanan bawah selesai dirender
+  await page.waitForTimeout(2500);
+
+  // Opsional: jika UI lama masih menampilkan tab "Text" / "Teks", klik dulu tanpa error jika tidak ada
+  const legacyTextTab = await findVisibleInFrames(page, (scope) =>
+    scope.locator('[role="tab"], [role="radio"]').filter({
+      hasText: /^\s*(text|teks)\s*$/i,
+    })
+  );
+  if (legacyTextTab) {
+    await legacyTextTab.locator.click({ timeout: 3000 }).catch(async () => {
+      await legacyTextTab.locator.evaluate((el) => el.click());
     });
     await page.waitForTimeout(1500);
   }
 
-  // Tunggu panel/tombol mode Text ("Select all" / "Pilih semua" / "Listen" / "Translate") muncul
-  for (let w = 0; w < 15; w++) {
-    const hasActionBtn = await findVisibleInFrames(page, (scope) =>
-      scope.locator('button, [role="button"]').filter({
-        hasText: /^\s*(select all|pilih semua|listen|dengarkan|translate|terjemahkan)\s*$/i,
-      })
-    );
-    if (hasActionBtn) {
-      await page.waitForTimeout(700);
-      break;
-    }
-    await page.waitForTimeout(600);
-  }
+  // 2. Klik tombol "Pilih teks" / "Select text" di pojok kanan bawah pratinjau gambar bagian atas
+  await clickPreviewTextActionButton(page);
+  await page.waitForTimeout(1800);
 
-  // 3. Klik tombol "Select all" / "Pilih semua" agar Google Lens membuka side panel berisi teks OCR terseleksi
+  // 3. Jika muncul tombol "Pilih semua" / "Select all", klik agar semua teks OCR terseleksi & panel teks terbuka
   const selectAllBtn = await findVisibleInFrames(page, (scope) =>
     scope.locator('button, [role="button"]').filter({
       hasText: /^\s*(select all|pilih semua)\s*$/i,
@@ -721,10 +892,44 @@ async function activateTextModeAndExtractDom(page) {
     await selectAllBtn.locator.click({ timeout: 5000 }).catch(async () => {
       await selectAllBtn.locator.evaluate((el) => el.click());
     });
-    await page.waitForTimeout(1600);
+    await page.waitForTimeout(1400);
   }
 
-  // 4. Ekstraksi teks khusus dari panel hasil OCR (tanpa fallback document.body.innerText)
+  // Kosongkan clipboard sebelum menekan Salin teks / Copy text agar tidak membaca teks lama
+  await page
+    .evaluate(async () => {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText('');
+      }
+    })
+    .catch(() => {});
+
+  // 4. Jika tombol "Salin teks" / "Copy text" muncul, klik lalu baca hasil OCR dari clipboard
+  const copyTextBtn = await findVisibleInFrames(page, (scope) =>
+    scope
+      .locator(
+        'button, [role="button"], [aria-label*="Salin teks" i], [aria-label*="Copy text" i]'
+      )
+      .filter({
+        hasText: /^\s*(salin teks|copy text|salin|copy)\s*$/i,
+      })
+  );
+  const copyAriaBtn =
+    copyTextBtn ||
+    (await findVisibleInFrames(page, (scope) =>
+      scope.locator('[aria-label*="Salin teks" i], [aria-label*="Copy text" i]')
+    ));
+
+  let clipboardText = '';
+  if (copyAriaBtn) {
+    await copyAriaBtn.locator.click({ timeout: 5000 }).catch(async () => {
+      await copyAriaBtn.locator.evaluate((el) => el.click());
+    });
+    await page.waitForTimeout(800);
+    clipboardText = await readClipboardSafely(page);
+  }
+
+  // 5. Ekstraksi teks OCR langsung dari panel DOM (side panel / node teks OCR) tanpa document.body.innerText
   const scopes = [page, ...page.frames()];
   const collected = [];
 
@@ -743,13 +948,27 @@ async function activateTextModeAndExtractDom(page) {
 
         const uiNoiseExact = new Set([
           'select all',
+          'select text',
           'listen',
           'translate',
           'search',
+          'all',
+          'images',
+          'videos',
+          'video',
+          'shopping',
+          'news',
+          'more',
           'pilih semua',
+          'pilih teks',
           'dengarkan',
           'terjemahkan',
           'telusuri',
+          'semua',
+          'gambar',
+          'belanja',
+          'berita',
+          'lainnya',
           'copy text',
           'copy',
           'salin teks',
@@ -757,6 +976,12 @@ async function activateTextModeAndExtractDom(page) {
           'text',
           'teks',
           'homework',
+          'ai overview',
+          'ringkasan ai',
+          'visual matches',
+          'kecocokan visual',
+          'about this image',
+          'tentang gambar ini',
           'sign in',
           'masuk',
         ]);
@@ -764,10 +989,11 @@ async function activateTextModeAndExtractDom(page) {
         const excludedAncestors =
           'header, nav, footer, form, [role="search"], [role="combobox"], [role="tablist"], button, [role="button"]';
 
-        // Prioritas A: Side panel OCR yang terbuka setelah klik "Select all" / "Pilih semua"
-        // (biasanya berada di [role="complementary"], [role="dialog"], atau panel dengan tombol Copy/Salin)
+        // Prioritas A: Side panel OCR yang terbuka setelah tombol Pilih teks / Salin teks diklik
         const sidePanels = Array.from(
-          document.querySelectorAll('[role="complementary"], [role="dialog"], [aria-label*="text" i], [aria-label*="teks" i]')
+          document.querySelectorAll(
+            '[role="complementary"], [role="dialog"], [aria-label*="text" i], [aria-label*="teks" i]'
+          )
         ).filter((panel) => !isHidden(panel) && !panel.closest(excludedAncestors));
 
         for (const panel of sidePanels) {
@@ -826,7 +1052,14 @@ async function activateTextModeAndExtractDom(page) {
     }
   }
 
-  return cleanLensText(collected.join('\n'));
+  const cleanedClipboard = cleanLensText(clipboardText);
+  const cleanedDom = cleanLensText(collected.join('\n'));
+
+  if (cleanedClipboard && (!cleanedDom || cleanedClipboard.length >= cleanedDom.length * 0.5)) {
+    return cleanedClipboard;
+  }
+
+  return cleanedDom || cleanedClipboard;
 }
 
 async function processSingleImage(page, filePath) {
@@ -947,6 +1180,12 @@ export async function runLensOcr(options = {}) {
     ...contextOptions,
   });
   await device.applyStealth(context);
+  await context
+    .grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://www.google.com' })
+    .catch(() => {});
+  await context
+    .grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://lens.google.com' })
+    .catch(() => {});
 
   const cleanup = async () => {
     await context.close().catch(() => {});
