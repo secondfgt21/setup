@@ -391,11 +391,6 @@ export function cleanLensText(rawText) {
       continue;
     }
 
-    // Hindari duplikasi persis berurutan
-    if (cleaned.length > 0 && cleaned[cleaned.length - 1] === trimmed) {
-      continue;
-    }
-
     cleaned.push(trimmed);
   }
 
@@ -1238,12 +1233,14 @@ async function activateTextModeAndExtractDom(page) {
     overlayResult = await extractImageOverlayOcrText(page);
   }
 
-  const pick = [clipboardText, selectionText, overlayResult.text]
-    .map((t) => stripSearchResultNoise(cleanLensText(t)))
-    .find((t) => t && t.length > 0);
-  const finalText = pick || '';
+  const cleanedClipboard = clipboardText ? stripSearchResultNoise(cleanLensText(clipboardText)) : '';
+  const cleanedSelection = selectionText ? stripSearchResultNoise(cleanLensText(selectionText)) : '';
+  // Overlay kata OCR berada langsung di atas gambar, jadi simpan semua teks apa adanya (termasuk OHH!, !, ?, dll.)
+  const rawOverlay = String(overlayResult.text || '').trim();
 
-  if (finalText && !clipboardText && overlayResult.text) {
+  const finalText = cleanedClipboard || cleanedSelection || rawOverlay || '';
+
+  if (finalText && !cleanedClipboard && !cleanedSelection && rawOverlay) {
     ui.sub(`Teks OCR diambil langsung dari overlay pratinjau gambar (${overlayResult.tokenCount} token).`);
   }
 
