@@ -38,7 +38,7 @@ if (process.platform === 'android') {
 const { chromium } = await import('playwright-core');
 import { resolveDeviceProfile } from './device-profile.mjs';
 
-const LENS_URL = 'https://lens.google.com/';
+const LENS_URL = 'https://www.google.com/imghp?hl=id';
 const LENS_FALLBACK_URL = 'https://www.google.com/?olud';
 const SUPPORTED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const MAX_RETRIES = 2; // 1 percobaan awal + maksimal 2x retry
@@ -402,22 +402,6 @@ async function findVisibleInFrames(page, locatorFactory) {
   return null;
 }
 
-async function findAttachedFileInput(page) {
-  const scopes = [page, ...page.frames()];
-  for (const scope of scopes) {
-    try {
-      const fileInputs = scope.locator('input[type="file"]');
-      const count = await fileInputs.count().catch(() => 0);
-      if (count > 0) {
-        return fileInputs.first();
-      }
-    } catch {
-      // Ignore frame during navigation
-    }
-  }
-  return null;
-}
-
 async function dismissGoogleConsentIfPresent(page) {
   const consentBtn = await findVisibleInFrames(page, (scope) =>
     scope.locator('button, [role="button"]').filter({
@@ -430,80 +414,176 @@ async function dismissGoogleConsentIfPresent(page) {
   }
 }
 
-async function submitAttachedImageAndWaitSearch(page) {
-  // Jika upload langsung me-redirect ke /search, langsung lanjut
-  if (/\/search\b/i.test(page.url())) {
-    return;
-  }
+const LENS_PANEL_TITLE_RE =
+  /telusuri gambar apa pun dengan google lens|search any image with google lens/i;
+const LENS_UPLOAD_BTN_RE = /upload a file|upload file|unggah file/i;
 
-  // 1. Tunggu sebentar (1 - 1.5s+) hingga chip lampiran gambar muncul
-  const chipLocatorFactory = (scope) =>
-    scope.getByText(/hapus lampiran file|remove file attachment|gambar ditambahkan|image added/i);
-
-  await page.waitForTimeout(1200);
-  for (let i = 0; i < 6; i++) {
-    if (/\/search\b/i.test(page.url())) return;
-    const chip = await findVisibleInFrames(page, chipLocatorFactory);
-    if (chip) {
-      ui.sub('Lampiran gambar terdeteksi di kotak pencarian, mengirim pencarian...');
-      break;
-    }
-    await page.waitForTimeout(300);
-  }
-
-  // 2. Kirim pencarian secara eksplisit: klik tombol kirim/telusuri aktif & tekan Enter
-  const submitBtn = await findVisibleInFrames(page, (scope) =>
-    scope
-      .locator(
-        'button[type="submit"], [aria-label*="Telusuri" i], [aria-label*="Search" i], [aria-label*="Kirim" i], [aria-label*="Submit" i]'
-      )
-      .filter({
-        hasNotText: /berdasarkan gambar|by image|suara|voice|hapus|remove|tutup|close/i,
-      })
+async function isLensPanelVisible(page) {
+  const titleVisible = await findVisibleInFrames(page, (scope) =>
+    scope.getByText(LENS_PANEL_TITLE_RE)
   );
+  if (titleVisible) return true;
 
-  let clickedSubmit = false;
-  if (submitBtn) {
-    const meta = await submitBtn.locator
-      .evaluate((el) => ({
-        label: `${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`.trim(),
-        disabled: el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true',
-      }))
-      .catch(() => ({ label: '', disabled: true }));
+  const uploadVisible = await findVisibleInFrames(page, (scope) =>
+    scope.getByText(LENS_UPLOAD_BTN_RE)
+  );
+  return Boolean(uploadVisible);
+}
 
-    if (
-      !meta.disabled &&
-      !/berdasarkan gambar|by image|suara|voice|hapus|remove|tutup|close/i.test(meta.label)
-    ) {
-      await submitBtn.locator.click({ timeout: 5000 }).catch(() => {});
-      clickedSubmit = true;
+async function clickLensCameraIcon(page) {
+  // Prioritas 1: Selector aria-label / tooltip kamera Google Lens
+  const primaryCam = await findVisibleInFrames(page, (scope) =>
+    scope.locator(
+      '[aria-label*="Telusuri berdasarkan gambar" i], [aria-label*="Search by image" i], [data-tooltip*="Telusuri berdasarkan gambar" i], [data-tooltip*="Search by image" i], [aria-label*="Google Lens" i]'
+    )
+  );
+  if (primaryCam) {
+    await primaryCam.locator.click({ timeout: 5000 }).catch(async () => {
+      await primaryCam.locator.evaluate((el) => el.click());
+    });
+    return true;
+  }
+
+  // Prioritas 2: Elemen [role="button"][data-ved] di dalam form pencarian (kanan ikon mikrofon)
+  const formButtons = page.locator(
+    'form[action*="/search"] [role="button"][data-ved], [role="search"] [role="button"][data-ved]'
+  );
+  const count = await formButtons.count().catch(() => 0);
+  for (let i = count - 1; i >= 0; i--) {
+    const btn = formButtons.nth(i);
+    if (!(await btn.isVisible().catch(() => false))) continue;
+    const label = await btn
+      .evaluate((el) => `${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`.trim())
+      .catch(() => '');
+    if (/suara|voice|hapus|clear|telusuri|search$/i.test(label) && !/gambar|image|lens/i.test(label)) {
+      continue;
+    }
+    await btn.click({ timeout: 5000 }).catch(async () => {
+      await btn.evaluate((el) => el.click());
+    });
+    return true;
+  }
+
+  return false;
+}
+
+async function findLensUploadButton(page) {
+  // Cari tombol/link upload yang benar-benar terlihat di panel Lens
+  const exactBtn = await findVisibleInFrames(page, (scope) =>
+    scope.locator('span, a, button, [role="button"]').filter({
+      hasText: /^\s*(?:upload a file|upload file|unggah file)\s*$/i,
+    })
+  );
+  if (exactBtn) return exactBtn;
+
+  return await findVisibleInFrames(page, (scope) =>
+    scope.getByText(LENS_UPLOAD_BTN_RE)
+  );
+}
+
+async function openLensDesktopAndUpload(page, filePath) {
+  // 1. Buka https://www.google.com/imghp?hl=id (fallback ?olud jika gagal memuat kotak pencarian)
+  await page.goto(LENS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForTimeout(1200);
+  await dismissGoogleConsentIfPresent(page);
+
+  let panelOpen = await isLensPanelVisible(page);
+
+  // 2. Jika panel "Telusuri gambar apa pun dengan Google Lens" belum terlihat, klik ikon kamera Lens
+  if (!panelOpen) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      ui.sub('Membuka panel upload Google Lens (klik ikon kamera)...');
+      const clicked = await clickLensCameraIcon(page);
+      if (!clicked && attempt === 1 && !/olud/i.test(page.url())) {
+        await page.goto(LENS_FALLBACK_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+        await page.waitForTimeout(1200);
+        await dismissGoogleConsentIfPresent(page);
+      }
+
+      // Tunggu panel upload Google Lens & tombol "upload file" / "Upload a file" benar-benar terlihat
+      for (let w = 0; w < 12; w++) {
+        const titleVisible = await findVisibleInFrames(page, (scope) =>
+          scope.getByText(LENS_PANEL_TITLE_RE)
+        );
+        const uploadBtn = await findLensUploadButton(page);
+        if (titleVisible && uploadBtn) {
+          panelOpen = true;
+          break;
+        }
+        await page.waitForTimeout(400);
+      }
+
+      if (panelOpen) break;
     }
   }
 
-  await page.waitForTimeout(500);
-
-  // Jika belum mulai navigasi ke /search, tekan Enter secara eksplisit
-  if (!/\/search\b/i.test(page.url())) {
-    const inputBox = await findVisibleInFrames(page, (scope) =>
-      scope.locator('textarea, input[type="text"], [role="combobox"], [contenteditable="true"]')
+  // Pastikan panel & tombol upload terlihat sebelum mengunggah
+  const uploadBtn = await findLensUploadButton(page);
+  if (!panelOpen && !uploadBtn) {
+    throw new Error(
+      'Panel upload Google Lens ("Telusuri gambar apa pun dengan Google Lens") tidak terbuka.'
     );
-    if (inputBox) {
-      await inputBox.locator.focus().catch(() => {});
-      await inputBox.locator.press('Enter').catch(async () => {
-        await page.keyboard.press('Enter').catch(() => {});
-      });
-    } else if (!clickedSubmit) {
-      await page.keyboard.press('Enter').catch(() => {});
+  }
+
+  // 3. Upload file melalui filechooser saat klik "upload file" / "Upload a file", atau input[type="file"] aktif
+  let uploaded = false;
+
+  if (uploadBtn) {
+    ui.sub('Mengunggah gambar melalui tombol upload Google Lens...');
+    const [fileChooser] = await Promise.all([
+      page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null),
+      uploadBtn.locator.click({ timeout: 5000 }).catch(async () => {
+        await uploadBtn.locator.evaluate((el) => el.click());
+      }),
+    ]);
+
+    if (fileChooser) {
+      await fileChooser.setFiles(filePath);
+      uploaded = true;
     }
   }
 
-  // 3. Tunggu maksimal 15 detik hingga URL berpindah ke halaman hasil pencarian (/search)
-  const deadline = Date.now() + 15000;
-  let retriedEnter = false;
+  if (!uploaded) {
+    // Jika filechooser tidak terpanggil karena <input type="file"> langsung dipasang saat klik
+    for (let w = 0; w < 8; w++) {
+      const encodedVisible = await findVisibleInFrames(page, (scope) =>
+        scope.locator('input[type="file"][name="encoded_image"]')
+      );
+      if (encodedVisible) {
+        await encodedVisible.locator.setInputFiles(filePath);
+        uploaded = true;
+        break;
+      }
 
+      const scopes = [page, ...page.frames()];
+      for (const scope of scopes) {
+        const encoded = scope.locator('input[type="file"][name="encoded_image"]');
+        if ((await encoded.count().catch(() => 0)) > 0) {
+          await encoded.last().setInputFiles(filePath);
+          uploaded = true;
+          break;
+        }
+        const generic = scope.locator('input[type="file"]');
+        if ((await generic.count().catch(() => 0)) > 0) {
+          await generic.last().setInputFiles(filePath);
+          uploaded = true;
+          break;
+        }
+      }
+      if (uploaded) break;
+      await page.waitForTimeout(350);
+    }
+  }
+
+  if (!uploaded) {
+    throw new Error('Gagal memicu filechooser maupun menemukan input[type="file"] pada panel Google Lens.');
+  }
+
+  // 4. Tunggu maksimal 20 detik hingga Google otomatis mengunggah & mengarahkan URL ke /search
+  const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     if (/\/search\b/i.test(page.url())) {
-      ui.sub(`Berhasil masuk ke halaman hasil pencarian: ${page.url().slice(0, 72)}`);
+      ui.sub(`Berhasil masuk ke halaman hasil Lens: ${page.url().slice(0, 72)}`);
       return;
     }
 
@@ -516,118 +596,12 @@ async function submitAttachedImageAndWaitSearch(page) {
       throw new Error('Google menampilkan verifikasi CAPTCHA / unusual traffic.');
     }
 
-    if (!retriedEnter && deadline - Date.now() < 9000) {
-      retriedEnter = true;
-      await page.keyboard.press('Enter').catch(() => {});
-    }
-
     await page.waitForTimeout(500);
   }
 
   throw new Error(
-    `Halaman tidak berpindah ke hasil pencarian Lens (/search) dalam 15 detik (URL saat ini: ${page.url()}).`
+    `URL tidak berpindah ke halaman hasil Lens (/search) dalam 20 detik setelah upload (URL saat ini: ${page.url()}).`
   );
-}
-
-async function openLensDesktopAndUpload(page, filePath) {
-  // 1. Buka https://lens.google.com/ (biasanya otomatis redirect ke https://www.google.com/?olud)
-  await page.goto(LENS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForTimeout(1500);
-  await dismissGoogleConsentIfPresent(page);
-
-  const hasAnyUploadNow =
-    (await findAttachedFileInput(page)) ||
-    (await findVisibleInFrames(page, (scope) =>
-      scope.locator('text=/upload a file|unggah file/i')
-    ));
-
-  if (!hasAnyUploadNow) {
-    const lensIconBtn = await findVisibleInFrames(page, (scope) =>
-      scope.locator(
-        '[aria-label*="Search by image" i], [aria-label*="Telusuri berdasarkan gambar" i], [aria-label*="Google Lens" i], [data-tooltip*="image" i]'
-      )
-    );
-    if (lensIconBtn) {
-      await lensIconBtn.locator.click({ timeout: 5000 }).catch(() => {});
-      await page.waitForTimeout(1200);
-    } else if (!/olud/i.test(page.url())) {
-      await page.goto(LENS_FALLBACK_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-      await page.waitForTimeout(1500);
-      await dismissGoogleConsentIfPresent(page);
-    }
-  }
-
-  let uploaded = false;
-
-  // 2. Cek apakah input[type="file"] sudah langsung terpasang di DOM
-  for (let w = 0; w < 6; w++) {
-    const directInput = await findAttachedFileInput(page);
-    if (directInput) {
-      await directInput.setInputFiles(filePath);
-      uploaded = true;
-      break;
-    }
-    await page.waitForTimeout(400);
-  }
-
-  // 3. Jika input[type="file"] belum terpasang, klik "Upload a file" / "Unggah file" + waitForEvent('filechooser')
-  if (!uploaded) {
-    const uploadBtn = await findVisibleInFrames(page, (scope) =>
-      scope.locator('text=/upload a file|unggah file/i')
-    );
-
-    if (uploadBtn) {
-      const fileChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null);
-      await uploadBtn.locator.click({ timeout: 5000 }).catch(async () => {
-        await uploadBtn.locator.evaluate((el) => el.click());
-      });
-
-      const fileChooser = await fileChooserPromise;
-      if (fileChooser) {
-        await fileChooser.setFiles(filePath);
-        uploaded = true;
-      } else {
-        const mountedInput = await findAttachedFileInput(page);
-        if (mountedInput) {
-          await mountedInput.setInputFiles(filePath);
-          uploaded = true;
-        }
-      }
-    }
-  }
-
-  // 4. Upaya terakhir: klik ikon kamera Lens lalu tangkap filechooser / input[type="file"]
-  if (!uploaded) {
-    const lensCameraBtn = await findVisibleInFrames(page, (scope) =>
-      scope.locator(
-        '[aria-label*="Search by image" i], [aria-label*="Telusuri berdasarkan gambar" i], [aria-label*="Google Lens" i]'
-      )
-    );
-    if (lensCameraBtn) {
-      await lensCameraBtn.locator.click({ timeout: 5000 }).catch(() => {});
-      await page.waitForTimeout(1000);
-
-      const retryUploadBtn = await findVisibleInFrames(page, (scope) =>
-        scope.locator('text=/upload a file|unggah file/i')
-      );
-      if (retryUploadBtn) {
-        const fileChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null);
-        await retryUploadBtn.locator.click({ timeout: 5000 }).catch(() => {});
-        const fileChooser = await fileChooserPromise;
-        if (fileChooser) {
-          await fileChooser.setFiles(filePath);
-          uploaded = true;
-        }
-      }
-    }
-  }
-
-  if (!uploaded) {
-    await page.setInputFiles('input[type="file"]', filePath, { timeout: 10000 });
-  }
-
-  // 5. Submit eksplisit setelah upload & pastikan URL pindah ke /search
-  await submitAttachedImageAndWaitSearch(page);
 }
 
 async function activateTextModeAndExtractDom(page) {
