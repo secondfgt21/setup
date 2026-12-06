@@ -430,13 +430,111 @@ async function dismissGoogleConsentIfPresent(page) {
   }
 }
 
+async function submitAttachedImageAndWaitSearch(page) {
+  // Jika upload langsung me-redirect ke /search, langsung lanjut
+  if (/\/search\b/i.test(page.url())) {
+    return;
+  }
+
+  // 1. Tunggu sebentar (1 - 1.5s+) hingga chip lampiran gambar muncul
+  const chipLocatorFactory = (scope) =>
+    scope.getByText(/hapus lampiran file|remove file attachment|gambar ditambahkan|image added/i);
+
+  await page.waitForTimeout(1200);
+  for (let i = 0; i < 6; i++) {
+    if (/\/search\b/i.test(page.url())) return;
+    const chip = await findVisibleInFrames(page, chipLocatorFactory);
+    if (chip) {
+      ui.sub('Lampiran gambar terdeteksi di kotak pencarian, mengirim pencarian...');
+      break;
+    }
+    await page.waitForTimeout(300);
+  }
+
+  // 2. Kirim pencarian secara eksplisit: klik tombol kirim/telusuri aktif & tekan Enter
+  const submitBtn = await findVisibleInFrames(page, (scope) =>
+    scope
+      .locator(
+        'button[type="submit"], [aria-label*="Telusuri" i], [aria-label*="Search" i], [aria-label*="Kirim" i], [aria-label*="Submit" i]'
+      )
+      .filter({
+        hasNotText: /berdasarkan gambar|by image|suara|voice|hapus|remove|tutup|close/i,
+      })
+  );
+
+  let clickedSubmit = false;
+  if (submitBtn) {
+    const meta = await submitBtn.locator
+      .evaluate((el) => ({
+        label: `${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`.trim(),
+        disabled: el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true',
+      }))
+      .catch(() => ({ label: '', disabled: true }));
+
+    if (
+      !meta.disabled &&
+      !/berdasarkan gambar|by image|suara|voice|hapus|remove|tutup|close/i.test(meta.label)
+    ) {
+      await submitBtn.locator.click({ timeout: 5000 }).catch(() => {});
+      clickedSubmit = true;
+    }
+  }
+
+  await page.waitForTimeout(500);
+
+  // Jika belum mulai navigasi ke /search, tekan Enter secara eksplisit
+  if (!/\/search\b/i.test(page.url())) {
+    const inputBox = await findVisibleInFrames(page, (scope) =>
+      scope.locator('textarea, input[type="text"], [role="combobox"], [contenteditable="true"]')
+    );
+    if (inputBox) {
+      await inputBox.locator.focus().catch(() => {});
+      await inputBox.locator.press('Enter').catch(async () => {
+        await page.keyboard.press('Enter').catch(() => {});
+      });
+    } else if (!clickedSubmit) {
+      await page.keyboard.press('Enter').catch(() => {});
+    }
+  }
+
+  // 3. Tunggu maksimal 15 detik hingga URL berpindah ke halaman hasil pencarian (/search)
+  const deadline = Date.now() + 15000;
+  let retriedEnter = false;
+
+  while (Date.now() < deadline) {
+    if (/\/search\b/i.test(page.url())) {
+      ui.sub(`Berhasil masuk ke halaman hasil pencarian: ${page.url().slice(0, 72)}`);
+      return;
+    }
+
+    const blocked = await page
+      .getByText(/unusual traffic|captcha|not a robot|bukan robot/i)
+      .first()
+      .isVisible()
+      .catch(() => false);
+    if (blocked) {
+      throw new Error('Google menampilkan verifikasi CAPTCHA / unusual traffic.');
+    }
+
+    if (!retriedEnter && deadline - Date.now() < 9000) {
+      retriedEnter = true;
+      await page.keyboard.press('Enter').catch(() => {});
+    }
+
+    await page.waitForTimeout(500);
+  }
+
+  throw new Error(
+    `Halaman tidak berpindah ke hasil pencarian Lens (/search) dalam 15 detik (URL saat ini: ${page.url()}).`
+  );
+}
+
 async function openLensDesktopAndUpload(page, filePath) {
   // 1. Buka https://lens.google.com/ (biasanya otomatis redirect ke https://www.google.com/?olud)
   await page.goto(LENS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(1500);
   await dismissGoogleConsentIfPresent(page);
 
-  // Pastikan jika tidak ada input[type="file"] maupun tombol upload, coba langsung https://www.google.com/?olud
   const hasAnyUploadNow =
     (await findAttachedFileInput(page)) ||
     (await findVisibleInFrames(page, (scope) =>
@@ -444,7 +542,6 @@ async function openLensDesktopAndUpload(page, filePath) {
     ));
 
   if (!hasAnyUploadNow) {
-    // Jika mendarat di beranda google.com biasa, coba klik ikon Lens atau buka ?olud langsung
     const lensIconBtn = await findVisibleInFrames(page, (scope) =>
       scope.locator(
         '[aria-label*="Search by image" i], [aria-label*="Telusuri berdasarkan gambar" i], [aria-label*="Google Lens" i], [data-tooltip*="image" i]'
@@ -460,73 +557,87 @@ async function openLensDesktopAndUpload(page, filePath) {
     }
   }
 
+  let uploaded = false;
+
   // 2. Cek apakah input[type="file"] sudah langsung terpasang di DOM
   for (let w = 0; w < 6; w++) {
     const directInput = await findAttachedFileInput(page);
     if (directInput) {
       await directInput.setInputFiles(filePath);
-      return;
+      uploaded = true;
+      break;
     }
     await page.waitForTimeout(400);
   }
 
-  // 3. Jika input[type="file"] belum terpasang di DOM, cek tombol "Upload a file" / "Unggah file"
-  //    dan gunakan page.waitForEvent('filechooser') sambil mengkliknya
-  const uploadBtn = await findVisibleInFrames(page, (scope) =>
-    scope.locator('text=/upload a file|unggah file/i')
-  );
-
-  if (uploadBtn) {
-    const fileChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null);
-    await uploadBtn.locator.click({ timeout: 5000 }).catch(async () => {
-      await uploadBtn.locator.evaluate((el) => el.click());
-    });
-
-    const fileChooser = await fileChooserPromise;
-    if (fileChooser) {
-      await fileChooser.setFiles(filePath);
-      return;
-    }
-
-    // Terkadang klik tombol upload memasang input[type="file"] ke DOM tanpa membuka filechooser
-    const mountedInput = await findAttachedFileInput(page);
-    if (mountedInput) {
-      await mountedInput.setInputFiles(filePath);
-      return;
-    }
-  }
-
-  // 4. Upaya terakhir: coba klik ikon kamera Lens lalu tangkap filechooser / input[type="file"]
-  const lensCameraBtn = await findVisibleInFrames(page, (scope) =>
-    scope.locator(
-      '[aria-label*="Search by image" i], [aria-label*="Telusuri berdasarkan gambar" i], [aria-label*="Google Lens" i]'
-    )
-  );
-  if (lensCameraBtn) {
-    await lensCameraBtn.locator.click({ timeout: 5000 }).catch(() => {});
-    await page.waitForTimeout(1000);
-
-    const retryUploadBtn = await findVisibleInFrames(page, (scope) =>
+  // 3. Jika input[type="file"] belum terpasang, klik "Upload a file" / "Unggah file" + waitForEvent('filechooser')
+  if (!uploaded) {
+    const uploadBtn = await findVisibleInFrames(page, (scope) =>
       scope.locator('text=/upload a file|unggah file/i')
     );
-    if (retryUploadBtn) {
+
+    if (uploadBtn) {
       const fileChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null);
-      await retryUploadBtn.locator.click({ timeout: 5000 }).catch(() => {});
+      await uploadBtn.locator.click({ timeout: 5000 }).catch(async () => {
+        await uploadBtn.locator.evaluate((el) => el.click());
+      });
+
       const fileChooser = await fileChooserPromise;
       if (fileChooser) {
         await fileChooser.setFiles(filePath);
-        return;
+        uploaded = true;
+      } else {
+        const mountedInput = await findAttachedFileInput(page);
+        if (mountedInput) {
+          await mountedInput.setInputFiles(filePath);
+          uploaded = true;
+        }
       }
     }
   }
 
-  // Fallback standar sesuai Playwright
-  await page.setInputFiles('input[type="file"]', filePath, { timeout: 10000 });
+  // 4. Upaya terakhir: klik ikon kamera Lens lalu tangkap filechooser / input[type="file"]
+  if (!uploaded) {
+    const lensCameraBtn = await findVisibleInFrames(page, (scope) =>
+      scope.locator(
+        '[aria-label*="Search by image" i], [aria-label*="Telusuri berdasarkan gambar" i], [aria-label*="Google Lens" i]'
+      )
+    );
+    if (lensCameraBtn) {
+      await lensCameraBtn.locator.click({ timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(1000);
+
+      const retryUploadBtn = await findVisibleInFrames(page, (scope) =>
+        scope.locator('text=/upload a file|unggah file/i')
+      );
+      if (retryUploadBtn) {
+        const fileChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null);
+        await retryUploadBtn.locator.click({ timeout: 5000 }).catch(() => {});
+        const fileChooser = await fileChooserPromise;
+        if (fileChooser) {
+          await fileChooser.setFiles(filePath);
+          uploaded = true;
+        }
+      }
+    }
+  }
+
+  if (!uploaded) {
+    await page.setInputFiles('input[type="file"]', filePath, { timeout: 10000 });
+  }
+
+  // 5. Submit eksplisit setelah upload & pastikan URL pindah ke /search
+  await submitAttachedImageAndWaitSearch(page);
 }
 
 async function activateTextModeAndExtractDom(page) {
-  // Tunggu halaman hasil Lens termuat (URL berubah atau tab/hasil muncul)
-  for (let w = 0; w < 45; w++) {
+  if (!/\/search\b/i.test(page.url())) {
+    throw new Error(`Bukan halaman hasil pencarian Lens (${page.url()}).`);
+  }
+
+  // 1. Tunggu tab "Text" / "Teks" muncul pada halaman hasil Lens (/search)
+  let textTabFound = null;
+  for (let w = 0; w < 25; w++) {
     const blocked = await page
       .getByText(/unusual traffic|captcha|not a robot|bukan robot/i)
       .first()
@@ -536,169 +647,169 @@ async function activateTextModeAndExtractDom(page) {
       throw new Error('Google menampilkan verifikasi CAPTCHA / unusual traffic.');
     }
 
-    const textTab = await findVisibleInFrames(page, (scope) =>
+    textTabFound = await findVisibleInFrames(page, (scope) =>
       scope.locator('[role="tab"], button, a, [role="button"], [role="radio"]').filter({
         hasText: /^\s*(text|teks)\s*$/i,
       })
     );
-    const hasResultsRegion = await findVisibleInFrames(page, (scope) =>
-      scope.locator('[role="main"], [aria-label*="lens" i]')
-    );
-
-    if (textTab || (/\/search\b/i.test(page.url()) && hasResultsRegion && w >= 4)) {
-      break;
-    }
+    if (textTabFound) break;
 
     await page.waitForTimeout(800);
   }
 
-  // Pastikan tab/mode "Text" (atau "Teks") aktif
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const textTab = await findVisibleInFrames(page, (scope) =>
-      scope.locator('[role="tab"], button, a, [role="button"], [role="radio"]').filter({
-        hasText: /^\s*(text|teks)\s*$/i,
-      })
-    );
-    if (textTab) {
-      const selected = await textTab.locator
-        .evaluate(
-          (el) =>
-            el.getAttribute('aria-selected') === 'true' ||
-            el.getAttribute('aria-pressed') === 'true' ||
-            el.getAttribute('aria-checked') === 'true'
-        )
-        .catch(() => false);
-      if (!selected) {
-        await textTab.locator.click({ timeout: 5000 }).catch(async () => {
-          await textTab.locator.evaluate((el) => el.click());
-        });
-        await page.waitForTimeout(1800);
-      }
-      break;
-    }
-    await page.waitForTimeout(700);
+  if (!textTabFound) {
+    throw new Error('Tab "Text / Teks" tidak ditemukan di halaman hasil Google Lens.');
   }
 
-  // Tunggu layer teks atau tombol aksi Text selesai dirender
+  // 2. Pastikan tab Text / Teks benar-benar diklik dan aktif
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const selected = await textTabFound.locator
+      .evaluate(
+        (el) =>
+          el.getAttribute('aria-selected') === 'true' ||
+          el.getAttribute('aria-pressed') === 'true' ||
+          el.getAttribute('aria-checked') === 'true'
+      )
+      .catch(() => false);
+
+    if (selected) break;
+
+    await textTabFound.locator.click({ timeout: 5000 }).catch(async () => {
+      await textTabFound.locator.evaluate((el) => el.click());
+    });
+    await page.waitForTimeout(1500);
+  }
+
+  // Tunggu panel/tombol mode Text ("Select all" / "Pilih semua" / "Listen" / "Translate") muncul
   for (let w = 0; w < 15; w++) {
-    const hasActionOrText = await findVisibleInFrames(page, (scope) =>
+    const hasActionBtn = await findVisibleInFrames(page, (scope) =>
       scope.locator('button, [role="button"]').filter({
-        hasText: /^\s*(select all|listen|translate|pilih semua|dengarkan|terjemahkan)\s*$/i,
+        hasText: /^\s*(select all|pilih semua|listen|dengarkan|translate|terjemahkan)\s*$/i,
       })
     );
-    if (hasActionOrText) {
-      await page.waitForTimeout(900);
+    if (hasActionBtn) {
+      await page.waitForTimeout(700);
       break;
     }
-    await page.waitForTimeout(700);
+    await page.waitForTimeout(600);
   }
 
-  // Fungsi ekstraksi teks langsung dari elemen DOM (tanpa navigator.clipboard)
-  const extractFromDom = async () => {
-    const scopes = [page, ...page.frames()];
-    const collected = [];
+  // 3. Klik tombol "Select all" / "Pilih semua" agar Google Lens membuka side panel berisi teks OCR terseleksi
+  const selectAllBtn = await findVisibleInFrames(page, (scope) =>
+    scope.locator('button, [role="button"]').filter({
+      hasText: /^\s*(select all|pilih semua)\s*$/i,
+    })
+  );
+  if (selectAllBtn) {
+    await selectAllBtn.locator.click({ timeout: 5000 }).catch(async () => {
+      await selectAllBtn.locator.evaluate((el) => el.click());
+    });
+    await page.waitForTimeout(1600);
+  }
 
-    for (const scope of scopes) {
-      try {
-        const text = await scope.evaluate(() => {
-          const isHidden = (el) => {
-            if (!el) return true;
-            const style = window.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-              return true;
-            }
-            const rect = el.getBoundingClientRect();
-            return rect.width === 0 && rect.height === 0;
-          };
+  // 4. Ekstraksi teks khusus dari panel hasil OCR (tanpa fallback document.body.innerText)
+  const scopes = [page, ...page.frames()];
+  const collected = [];
 
-          const uiNoiseExact = new Set([
-            'select all',
-            'listen',
-            'translate',
-            'search',
-            'pilih semua',
-            'dengarkan',
-            'terjemahkan',
-            'telusuri',
-            'copy text',
-            'copy',
-            'salin teks',
-            'salin',
-            'text',
-            'teks',
-            'homework',
-            'sign in',
-            'masuk',
-          ]);
+  for (const scope of scopes) {
+    try {
+      const text = await scope.evaluate(() => {
+        const isHidden = (el) => {
+          if (!el) return true;
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+            return true;
+          }
+          const rect = el.getBoundingClientRect();
+          return rect.width === 0 && rect.height === 0;
+        };
 
-          // Strategi 1: Ambil container teks OCR Google Lens (overlay text / side text panel)
-          const ocrNodes = Array.from(
-            document.querySelectorAll(
-              '[data-ved] [dir="auto"], [role="region"] [dir="auto"], [data-text], [aria-label][role="textbox"], [contenteditable="true"]'
-            )
+        const uiNoiseExact = new Set([
+          'select all',
+          'listen',
+          'translate',
+          'search',
+          'pilih semua',
+          'dengarkan',
+          'terjemahkan',
+          'telusuri',
+          'copy text',
+          'copy',
+          'salin teks',
+          'salin',
+          'text',
+          'teks',
+          'homework',
+          'sign in',
+          'masuk',
+        ]);
+
+        const excludedAncestors =
+          'header, nav, footer, form, [role="search"], [role="combobox"], [role="tablist"], button, [role="button"]';
+
+        // Prioritas A: Side panel OCR yang terbuka setelah klik "Select all" / "Pilih semua"
+        // (biasanya berada di [role="complementary"], [role="dialog"], atau panel dengan tombol Copy/Salin)
+        const sidePanels = Array.from(
+          document.querySelectorAll('[role="complementary"], [role="dialog"], [aria-label*="text" i], [aria-label*="teks" i]')
+        ).filter((panel) => !isHidden(panel) && !panel.closest(excludedAncestors));
+
+        for (const panel of sidePanels) {
+          const nodes = Array.from(
+            panel.querySelectorAll('[data-text], [dir="auto"], p, div, span')
           ).filter((el) => {
-            if (isHidden(el)) return false;
-            if (el.closest('header, nav, footer, [role="tablist"], button, [role="button"]')) {
-              return false;
-            }
+            if (isHidden(el) || el.closest(excludedAncestors)) return false;
             const t = (el.getAttribute('data-text') || el.innerText || '').trim();
-            if (!t) return false;
-            return !uiNoiseExact.has(t.toLowerCase());
+            return Boolean(t) && !uiNoiseExact.has(t.toLowerCase());
           });
 
-          const leafOcrNodes = ocrNodes.filter(
-            (el) => !ocrNodes.some((other) => other !== el && el.contains(other))
-          );
-
-          if (leafOcrNodes.length > 0) {
-            return leafOcrNodes
+          const leafNodes = nodes.filter((el) => !nodes.some((other) => other !== el && el.contains(other)));
+          if (leafNodes.length > 0) {
+            const panelText = leafNodes
               .map((el) => (el.getAttribute('data-text') || el.innerText || '').trim())
               .filter(Boolean)
               .join('\n');
+            if (panelText.trim()) return panelText;
           }
+        }
 
-          // Strategi 2: Clone [role="main"] / body, buang elemen navigasi & tombol UI Lens, baca innerText
-          const root = document.querySelector('[role="main"]') || document.body;
-          if (!root) return '';
-
-          const clone = root.cloneNode(true);
-          clone
-            .querySelectorAll(
-              'script, style, noscript, svg, header, nav, footer, button, [role="button"], [role="tab"], [role="tablist"]'
-            )
-            .forEach((n) => n.remove());
-
-          return (clone.innerText || clone.textContent || '').trim();
+        // Prioritas B: Node teks OCR Google Lens di dalam area hasil ([role="main"] / overlay teks)
+        const ocrNodes = Array.from(
+          document.querySelectorAll(
+            '[data-text], [role="main"] [dir="auto"], [data-ved] [dir="auto"], [role="region"] [dir="auto"], [aria-label][role="textbox"], [contenteditable="true"]'
+          )
+        ).filter((el) => {
+          if (isHidden(el)) return false;
+          if (el.closest(excludedAncestors)) return false;
+          // Abaikan kartu link hasil "Visual matches"
+          if (el.closest('a[href]')) return false;
+          const t = (el.getAttribute('data-text') || el.innerText || '').trim();
+          if (!t) return false;
+          return !uiNoiseExact.has(t.toLowerCase());
         });
 
-        if (text && text.trim()) {
-          collected.push(text.trim());
+        const leafOcrNodes = ocrNodes.filter(
+          (el) => !ocrNodes.some((other) => other !== el && el.contains(other))
+        );
+
+        if (leafOcrNodes.length > 0) {
+          return leafOcrNodes
+            .map((el) => (el.getAttribute('data-text') || el.innerText || '').trim())
+            .filter(Boolean)
+            .join('\n');
         }
-      } catch {
-        // Ignore cross-origin or navigating frame
+
+        return '';
+      });
+
+      if (text && text.trim()) {
+        collected.push(text.trim());
       }
-    }
-
-    return cleanLensText(collected.join('\n'));
-  };
-
-  let extracted = await extractFromDom();
-
-  // Jika DOM belum menampilkan blok teks penuh, klik "Select all" / "Pilih semua" untuk membuka panel teks DOM
-  if (!extracted) {
-    const selectAllBtn = await findVisibleInFrames(page, (scope) =>
-      scope.locator('button, [role="button"]').filter({
-        hasText: /^\s*(select all|pilih semua)\s*$/i,
-      })
-    );
-    if (selectAllBtn) {
-      await selectAllBtn.locator.click({ timeout: 5000 }).catch(() => {});
-      await page.waitForTimeout(1500);
-      extracted = await extractFromDom();
+    } catch {
+      // Ignore cross-origin or navigating frame
     }
   }
 
-  return extracted;
+  return cleanLensText(collected.join('\n'));
 }
 
 async function processSingleImage(page, filePath) {
