@@ -1,25 +1,26 @@
 /**
- * Google Lens Comic OCR Bot (Termux & Desktop Playwright Core)
+ * Google Lens Comic OCR Bot (Termux Headless Desktop & Desktop Playwright Core)
  *
  * Fitur:
+ * - Emulasi Browser Desktop (Linux x86_64, 1280x800, isMobile: false) via device-profile.mjs
+ * - Login tanpa GUI via ./cookies.json (headless: true + context.addCookies) & --import-cookies
+ * - Persistent session di ./profiles/lens-session
  * - Natural sort gambar di ./input-komik (gambar-1.jpg .. gambar 50.jpg)
- * - Persistent session di ./profiles/lens-session (login manual via --login)
- * - Upload langsung via input[type="file"] ke https://lens.google.com/
+ * - Alur upload Google Lens desktop: input[type="file"] + fallback filechooser ("Upload a file" / "Unggah file")
  * - Ekstraksi teks langsung dari DOM (tanpa navigator.clipboard) + pembersihan UI Lens
  * - Simpan per halaman ke ./output-komik/halaman-01.txt, gabungan ke ./output-komik/semua-teks.txt,
  *   dan checkpoint resume otomatis di ./output-komik/progress.json
- * - Retry maksimal 2x per gambar, screenshot error ke ./last-error-lens.png, jeda acak 3-6 detik
+ * - Retry maksimal 2x per gambar, screenshot error ke ./last-error-lens.png sebelum retry, jeda acak 3-6 detik
  *
  * Jalankan:
- *   Login manual Google (sekali): node bot6.mjs --login
- *   Ekstrak OCR komik            : node bot6.mjs
+ *   Import cookie Google (opsional): node bot6.mjs --import-cookies
+ *   Ekstrak OCR komik               : node bot6.mjs
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
 // PATCH WAJIB TERMUX NATIVE:
@@ -38,9 +39,10 @@ const { chromium } = await import('playwright-core');
 import { resolveDeviceProfile } from './device-profile.mjs';
 
 const LENS_URL = 'https://lens.google.com/';
-const GOOGLE_LOGIN_URL = 'https://accounts.google.com';
+const LENS_FALLBACK_URL = 'https://www.google.com/?olud';
 const SUPPORTED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const MAX_RETRIES = 2; // 1 percobaan awal + maksimal 2x retry
+const DESKTOP_VIEWPORT = { width: 1280, height: 800 };
 
 // ============================================================================
 // LOGGER & TERMINAL HELPERS
@@ -70,7 +72,7 @@ const ui = {
     const line = `${C.brightCyan}${'─'.repeat(48)}${C.reset}`;
     console.log('');
     console.log(line);
-    console.log(`${C.bold}${C.white}GOOGLE LENS COMIC OCR BOT (bot6.mjs)${C.reset}`);
+    console.log(`${C.bold}${C.white}GOOGLE LENS COMIC OCR BOT (bot6.mjs • DESKTOP)${C.reset}`);
     console.log(`${C.dim}Input: ./input-komik | Output: ./output-komik${C.reset}`);
     console.log(line);
   },
@@ -102,21 +104,8 @@ function randomDelayMs(minMs = 3000, maxMs = 6000) {
   return crypto.randomInt(minMs, maxMs + 1);
 }
 
-function promptEnter(question) {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-  });
-  return new Promise((resolve) => {
-    rl.question(question, (answer) => {
-      rl.close();
-      resolve(String(answer || ''));
-    });
-  });
-}
-
 // ============================================================================
-// CHROMIUM & FOLDER MANAGEMENT
+// CHROMIUM, DESKTOP OVERRIDE, & COOKIES LOADER
 // ============================================================================
 function resolveChromiumExecutable() {
   const candidates = [
@@ -140,6 +129,111 @@ function resolveChromiumExecutable() {
   throw new Error('Binary Chromium tidak ditemukan! Set CHROMIUM_PATH.');
 }
 
+function buildDesktopContextConfig(executablePath, options = {}) {
+  const device = resolveDeviceProfile(executablePath, {
+    layout: 'desktop',
+    locale: options.locale || 'id-ID',
+    log: null,
+  });
+
+  const desktopUserAgent = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${device.chromeMajor}.0.0.0 Safari/537.36`;
+
+  ui.info(
+    `Profil Browser (Override Desktop): Linux x86_64 • Chrome ${device.chromeMajor} • ${DESKTOP_VIEWPORT.width}x${DESKTOP_VIEWPORT.height}`
+  );
+
+  const contextOptions = device.getContextOptions({
+    userAgent: desktopUserAgent,
+    viewport: DESKTOP_VIEWPORT,
+    screen: DESKTOP_VIEWPORT,
+    deviceScaleFactor: 1,
+    isMobile: false,
+    hasTouch: false,
+    extraHTTPHeaders: {
+      ...device.extraHTTPHeaders,
+      'Sec-CH-UA-Mobile': '?0',
+      'Sec-CH-UA-Platform': '"Linux"',
+    },
+  });
+
+  return { device, desktopUserAgent, contextOptions };
+}
+
+function normalizeSameSite(raw) {
+  const val = String(raw || '').toLowerCase();
+  if (val === 'strict') return 'Strict';
+  if (val === 'no_restriction' || val === 'none') return 'None';
+  return 'Lax';
+}
+
+function loadAndNormalizeCookies(cookiesPath) {
+  if (!fs.existsSync(cookiesPath)) return null;
+
+  const raw = JSON.parse(fs.readFileSync(cookiesPath, 'utf8'));
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.cookies) ? raw.cookies : [];
+
+  const normalized = [];
+  for (const c of list) {
+    if (!c || !c.name || typeof c.value === 'undefined') continue;
+
+    const item = {
+      name: String(c.name),
+      value: String(c.value),
+      path: String(c.path || '/'),
+      httpOnly: Boolean(c.httpOnly),
+      secure: Boolean(c.secure),
+      sameSite: normalizeSameSite(c.sameSite),
+    };
+
+    if (c.url) {
+      item.url = String(c.url);
+    } else if (c.domain) {
+      item.domain = String(c.domain);
+    } else {
+      item.domain = '.google.com';
+    }
+
+    // Cookie dengan sameSite=None wajib secure=true di Playwright/Chromium
+    if (item.sameSite === 'None') {
+      item.secure = true;
+    }
+
+    const exp = Number(c.expires ?? c.expirationDate);
+    if (Number.isFinite(exp) && exp > 0) {
+      item.expires = Math.floor(exp);
+    }
+
+    normalized.push(item);
+  }
+
+  return normalized;
+}
+
+async function applyCookiesIfExists(context, cookiesPath) {
+  if (!fs.existsSync(cookiesPath)) {
+    ui.sub('File ./cookies.json tidak ditemukan — lanjut dalam mode headless tanpa cookie tambahan.');
+    return 0;
+  }
+
+  try {
+    const cookies = loadAndNormalizeCookies(cookiesPath);
+    if (!cookies || cookies.length === 0) {
+      ui.warn('File ./cookies.json kosong atau tidak memiliki cookie valid.');
+      return 0;
+    }
+
+    await context.addCookies(cookies);
+    ui.ok(`Memuat ${cookies.length} cookie dari ${path.basename(cookiesPath)} ke profil browser.`);
+    return cookies.length;
+  } catch (err) {
+    ui.warn(`Gagal membaca/memuat ${path.basename(cookiesPath)}: ${err.message}`);
+    return 0;
+  }
+}
+
+// ============================================================================
+// FOLDER MANAGEMENT & NATURAL SORT
+// ============================================================================
 export function naturalSortFiles(files) {
   return [...files].sort((a, b) =>
     a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
@@ -256,7 +350,7 @@ export function cleanLensText(rawText) {
       continue;
     }
 
-    // Hapus gabungan tombol aksi Lens dalam 1 baris (mis. "Select all Listen Translate Search")
+    // Hapus gabungan tombol aksi Lens dalam 1 baris
     if (
       /^(?:(?:select all|listen|translate|search|copy text|copy|pilih semua|dengarkan|terjemahkan|telusuri)\s*){2,}$/i.test(
         trimmed
@@ -287,14 +381,14 @@ export function cleanLensText(rawText) {
 }
 
 // ============================================================================
-// PLAYWRIGHT / GOOGLE LENS DOM AUTOMATION
+// PLAYWRIGHT / GOOGLE LENS DESKTOP DOM AUTOMATION
 // ============================================================================
 async function findVisibleInFrames(page, locatorFactory) {
   const scopes = [page, ...page.frames()];
   for (const scope of scopes) {
     try {
       const list = locatorFactory(scope);
-      const count = Math.min(await list.count(), 20);
+      const count = Math.min(await list.count(), 25);
       for (let i = 0; i < count; i++) {
         const loc = list.nth(i);
         if (await loc.isVisible().catch(() => false)) {
@@ -303,6 +397,22 @@ async function findVisibleInFrames(page, locatorFactory) {
       }
     } catch {
       // Ignore detached frames during navigation
+    }
+  }
+  return null;
+}
+
+async function findAttachedFileInput(page) {
+  const scopes = [page, ...page.frames()];
+  for (const scope of scopes) {
+    try {
+      const fileInputs = scope.locator('input[type="file"]');
+      const count = await fileInputs.count().catch(() => 0);
+      if (count > 0) {
+        return fileInputs.first();
+      }
+    } catch {
+      // Ignore frame during navigation
     }
   }
   return null;
@@ -320,47 +430,103 @@ async function dismissGoogleConsentIfPresent(page) {
   }
 }
 
-async function uploadImageToLens(page, filePath) {
-  // 1. Cari input[type="file"] langsung di halaman / iframe
-  for (let w = 0; w < 12; w++) {
-    const scopes = [page, ...page.frames()];
-    for (const scope of scopes) {
-      const fileInputs = scope.locator('input[type="file"]');
-      const count = await fileInputs.count().catch(() => 0);
-      if (count > 0) {
-        await fileInputs.first().setInputFiles(filePath);
+async function openLensDesktopAndUpload(page, filePath) {
+  // 1. Buka https://lens.google.com/ (biasanya otomatis redirect ke https://www.google.com/?olud)
+  await page.goto(LENS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForTimeout(1500);
+  await dismissGoogleConsentIfPresent(page);
+
+  // Pastikan jika tidak ada input[type="file"] maupun tombol upload, coba langsung https://www.google.com/?olud
+  const hasAnyUploadNow =
+    (await findAttachedFileInput(page)) ||
+    (await findVisibleInFrames(page, (scope) =>
+      scope.locator('text=/upload a file|unggah file/i')
+    ));
+
+  if (!hasAnyUploadNow) {
+    // Jika mendarat di beranda google.com biasa, coba klik ikon Lens atau buka ?olud langsung
+    const lensIconBtn = await findVisibleInFrames(page, (scope) =>
+      scope.locator(
+        '[aria-label*="Search by image" i], [aria-label*="Telusuri berdasarkan gambar" i], [aria-label*="Google Lens" i], [data-tooltip*="image" i]'
+      )
+    );
+    if (lensIconBtn) {
+      await lensIconBtn.locator.click({ timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(1200);
+    } else if (!/olud/i.test(page.url())) {
+      await page.goto(LENS_FALLBACK_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await page.waitForTimeout(1500);
+      await dismissGoogleConsentIfPresent(page);
+    }
+  }
+
+  // 2. Cek apakah input[type="file"] sudah langsung terpasang di DOM
+  for (let w = 0; w < 6; w++) {
+    const directInput = await findAttachedFileInput(page);
+    if (directInput) {
+      await directInput.setInputFiles(filePath);
+      return;
+    }
+    await page.waitForTimeout(400);
+  }
+
+  // 3. Jika input[type="file"] belum terpasang di DOM, cek tombol "Upload a file" / "Unggah file"
+  //    dan gunakan page.waitForEvent('filechooser') sambil mengkliknya
+  const uploadBtn = await findVisibleInFrames(page, (scope) =>
+    scope.locator('text=/upload a file|unggah file/i')
+  );
+
+  if (uploadBtn) {
+    const fileChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null);
+    await uploadBtn.locator.click({ timeout: 5000 }).catch(async () => {
+      await uploadBtn.locator.evaluate((el) => el.click());
+    });
+
+    const fileChooser = await fileChooserPromise;
+    if (fileChooser) {
+      await fileChooser.setFiles(filePath);
+      return;
+    }
+
+    // Terkadang klik tombol upload memasang input[type="file"] ke DOM tanpa membuka filechooser
+    const mountedInput = await findAttachedFileInput(page);
+    if (mountedInput) {
+      await mountedInput.setInputFiles(filePath);
+      return;
+    }
+  }
+
+  // 4. Upaya terakhir: coba klik ikon kamera Lens lalu tangkap filechooser / input[type="file"]
+  const lensCameraBtn = await findVisibleInFrames(page, (scope) =>
+    scope.locator(
+      '[aria-label*="Search by image" i], [aria-label*="Telusuri berdasarkan gambar" i], [aria-label*="Google Lens" i]'
+    )
+  );
+  if (lensCameraBtn) {
+    await lensCameraBtn.locator.click({ timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(1000);
+
+    const retryUploadBtn = await findVisibleInFrames(page, (scope) =>
+      scope.locator('text=/upload a file|unggah file/i')
+    );
+    if (retryUploadBtn) {
+      const fileChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null);
+      await retryUploadBtn.locator.click({ timeout: 5000 }).catch(() => {});
+      const fileChooser = await fileChooserPromise;
+      if (fileChooser) {
+        await fileChooser.setFiles(filePath);
         return;
       }
     }
-
-    // Jika belum muncul di DOM, coba klik pemicu "upload a file" sambil mencegat filechooser
-    if (w === 3 || w === 7) {
-      const uploadTrigger = await findVisibleInFrames(page, (scope) =>
-        scope.locator('button, a, [role="button"], span').filter({
-          hasText: /upload a file|unggah file|choose file|pilih file|upload image/i,
-        })
-      );
-      if (uploadTrigger) {
-        const chooserPromise = page.waitForEvent('filechooser', { timeout: 3500 }).catch(() => null);
-        await uploadTrigger.locator.click({ timeout: 4000 }).catch(() => {});
-        const chooser = await chooserPromise;
-        if (chooser) {
-          await chooser.setFiles(filePath);
-          return;
-        }
-      }
-    }
-
-    await page.waitForTimeout(500);
   }
 
-  // Fallback langsung sesuai instruksi page.setInputFiles('input[type="file"]', filePath)
-  await page.setInputFiles('input[type="file"]', filePath, { timeout: 15000 });
+  // Fallback standar sesuai Playwright
+  await page.setInputFiles('input[type="file"]', filePath, { timeout: 10000 });
 }
 
 async function activateTextModeAndExtractDom(page) {
-  // Tunggu halaman hasil Lens termuat (URL berubah atau tab muncul)
-  for (let w = 0; w < 40; w++) {
+  // Tunggu halaman hasil Lens termuat (URL berubah atau tab/hasil muncul)
+  for (let w = 0; w < 45; w++) {
     const blocked = await page
       .getByText(/unusual traffic|captcha|not a robot|bukan robot/i)
       .first()
@@ -480,7 +646,6 @@ async function activateTextModeAndExtractDom(page) {
             return !uiNoiseExact.has(t.toLowerCase());
           });
 
-          // Ambil hanya leaf OCR node agar tidak dobel parent+child
           const leafOcrNodes = ocrNodes.filter(
             (el) => !ocrNodes.some((other) => other !== el && el.contains(other))
           );
@@ -519,7 +684,7 @@ async function activateTextModeAndExtractDom(page) {
 
   let extracted = await extractFromDom();
 
-  // Jika DOM belum menampilkan blok teks penuh, coba klik "Select all" / "Pilih semua" agar panel teks terbuka di DOM
+  // Jika DOM belum menampilkan blok teks penuh, klik "Select all" / "Pilih semua" untuk membuka panel teks DOM
   if (!extracted) {
     const selectAllBtn = await findVisibleInFrames(page, (scope) =>
       scope.locator('button, [role="button"]').filter({
@@ -537,10 +702,7 @@ async function activateTextModeAndExtractDom(page) {
 }
 
 async function processSingleImage(page, filePath) {
-  await page.goto(LENS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForTimeout(1200);
-  await dismissGoogleConsentIfPresent(page);
-  await uploadImageToLens(page, filePath);
+  await openLensDesktopAndUpload(page, filePath);
   return await activateTextModeAndExtractDom(page);
 }
 
@@ -548,20 +710,14 @@ async function processSingleImage(page, filePath) {
 // EXPORTABLE MAIN ENTRYPOINT
 // ============================================================================
 export async function runLensOcr(options = {}) {
-  const loginMode = Boolean(options.login);
-  const headless =
-    typeof options.headless === 'boolean'
-      ? options.headless
-      : loginMode
-      ? false
-      : process.env.HEADLESS === 'false'
-      ? false
-      : true;
+  const importCookiesOnly = Boolean(options.importCookies);
+  const headless = typeof options.headless === 'boolean' ? options.headless : true;
 
   const rootDir = process.cwd();
   const inputDir = path.resolve(rootDir, options.inputDir || 'input-komik');
   const outputDir = path.resolve(rootDir, options.outputDir || 'output-komik');
   const profileDir = path.resolve(rootDir, options.profileDir || path.join('profiles', 'lens-session'));
+  const cookiesPath = path.resolve(rootDir, options.cookiesPath || 'cookies.json');
   const errorScreenshotPath = path.resolve(rootDir, options.errorScreenshotPath || 'last-error-lens.png');
   const progressPath = path.join(outputDir, 'progress.json');
   const mergedPath = path.join(outputDir, 'semua-teks.txt');
@@ -570,10 +726,8 @@ export async function runLensOcr(options = {}) {
   ensureDirectories(inputDir, outputDir, profileDir);
 
   const executablePath = resolveChromiumExecutable();
-  const device = resolveDeviceProfile(executablePath, {
-    layout: options.layout || process.env.DEVICE_LAYOUT || 'mobile',
+  const { device, contextOptions } = buildDesktopContextConfig(executablePath, {
     locale: options.locale || 'id-ID',
-    log: ui,
   });
 
   const launchArgs = [
@@ -585,28 +739,32 @@ export async function runLensOcr(options = {}) {
     '--disable-blink-features=AutomationControlled',
     '--disable-popup-blocking',
     `--lang=${device.locale}`,
-    `--window-size=${device.viewport.width},${device.viewport.height}`,
+    `--window-size=${DESKTOP_VIEWPORT.width},${DESKTOP_VIEWPORT.height}`,
   ];
 
-  // Mode Login Manual: --login
-  if (loginMode) {
-    ui.step('LOGIN', `Membuka ${GOOGLE_LOGIN_URL} dengan profil persisten (${profileDir})...`);
+  // Mode --import-cookies: impor ./cookies.json ke persistent context dalam mode headless (tanpa XServer/GUI)
+  if (importCookiesOnly) {
+    if (!fs.existsSync(cookiesPath)) {
+      ui.warn(`File ${cookiesPath} tidak ditemukan. Letakkan file cookies.json di folder proyek terlebih dahulu.`);
+      return { imported: 0, cookiesPath, profileDir };
+    }
+
+    ui.step('COOKIES', `Mengimpor cookie dari ${path.basename(cookiesPath)} secara headless...`);
     const context = await chromium.launchPersistentContext(profileDir, {
       executablePath,
-      headless: false,
+      headless: true,
       args: launchArgs,
-      ...device.getContextOptions(),
+      ...contextOptions,
     });
     await device.applyStealth(context);
 
     try {
+      const count = await applyCookiesIfExists(context, cookiesPath);
       const page = context.pages()[0] || (await context.newPage());
       page.setDefaultTimeout(30000);
-      await page.goto(GOOGLE_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-      ui.info('Silakan login akun Google secara manual di jendela browser.');
-      await promptEnter(`\n${C.brightYellow}Tekan Enter di terminal setelah login selesai...${C.reset}`);
-      ui.ok('Sesi login tersimpan ke ./profiles/lens-session');
-      return { loggedIn: true, profileDir };
+      await page.goto(LENS_URL, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+      ui.ok(`Berhasil mengimpor ${count} cookie ke profil persisten ./profiles/lens-session.`);
+      return { imported: count, cookiesPath, profileDir };
     } finally {
       await context.close().catch(() => {});
     }
@@ -630,7 +788,6 @@ export async function runLensOcr(options = {}) {
   progress.total = imageFiles.length;
   saveProgress(progressPath, progress);
 
-  // Hitung berapa gambar yang belum selesai agar tidak membuka Chromium bila semua sudah selesai
   const pendingFiles = imageFiles.filter((fileName, idx) => {
     const rec = progress.completed[fileName];
     const pageFile = rec?.pageFile || formatPageFilename(idx + 1, imageFiles.length);
@@ -659,7 +816,7 @@ export async function runLensOcr(options = {}) {
     executablePath,
     headless,
     args: launchArgs,
-    ...device.getContextOptions(),
+    ...contextOptions,
   });
   await device.applyStealth(context);
 
@@ -680,6 +837,9 @@ export async function runLensOcr(options = {}) {
   let failed = 0;
 
   try {
+    // Muat ./cookies.json ke context.addCookies() sebelum membuka https://lens.google.com/ (jika ada)
+    await applyCookiesIfExists(context, cookiesPath);
+
     const page = context.pages()[0] || (await context.newPage());
     page.setDefaultTimeout(30000);
 
@@ -707,7 +867,7 @@ export async function runLensOcr(options = {}) {
       }
       processedInRun += 1;
 
-      ui.step(`${pageNumber}/${imageFiles.length}`, `Memproses ${fileName} via Google Lens...`);
+      ui.step(`${pageNumber}/${imageFiles.length}`, `Memproses ${fileName} via Google Lens (Desktop)...`);
 
       let lastErr = null;
       let extractedText = null;
@@ -724,7 +884,13 @@ export async function runLensOcr(options = {}) {
         } catch (err) {
           lastErr = err;
           ui.warn(`Percobaan ${attempt + 1} gagal (${fileName}): ${err.message}`);
-          await page.screenshot({ path: errorScreenshotPath, fullPage: true }).catch(() => {});
+          // Simpan screenshot sebelum retry agar penyebab kegagalan langsung terlihat
+          try {
+            await page.screenshot({ path: errorScreenshotPath, fullPage: true });
+            ui.sub(`Screenshot error disimpan: ${path.basename(errorScreenshotPath)}`);
+          } catch {
+            // Ignore screenshot failure
+          }
         }
       }
 
@@ -776,8 +942,15 @@ const isDirectRun =
   process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isDirectRun) {
-  const args = new Set(process.argv.slice(2));
-  runLensOcr({ login: args.has('--login') }).catch((err) => {
+  const args = process.argv.slice(2);
+  const hasImportFlag = args.some((a) => a === '--import-cookies' || a.startsWith('--import-cookies='));
+  const customCookieArg = args.find((a) => a.startsWith('--import-cookies='))?.split('=')[1];
+  const hasLegacyLoginFlag = args.includes('--login');
+
+  runLensOcr({
+    importCookies: hasImportFlag || hasLegacyLoginFlag,
+    ...(customCookieArg ? { cookiesPath: customCookieArg } : {}),
+  }).catch((err) => {
     ui.fail(err.message);
     process.exitCode = 1;
   });

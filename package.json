@@ -15,6 +15,7 @@
     "bot4": "node bot4.mjs",
     "bot5": "node bot5.mjs",
     "bot6": "node bot6.mjs",
+    "bot6:import": "node bot6.mjs --import-cookies",
     "bot6:login": "node bot6.mjs --login",
     "check-vpn": "node vpn.mjs",
     "test": "echo \"Error: no test specified\" && exit 1"
