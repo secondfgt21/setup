@@ -1082,6 +1082,131 @@ async function dumpUpperButtonsDiagnostics(page) {
   }
 }
 
+const OVERLAY_UI_NOISE_RE =
+  /^(ciutkan gambar lens|collapse lens image|terjemahkan gambar|translate image|pilih teks|select text|tutup|close|sebelumnya|berikutnya|previous|next|masukan|feedback|aplikasi google|google apps|akun google|google account|perbesar|perkecil|zoom in|zoom out|lainnya|more|bagikan|share)$/i;
+
+function joinOcrOverlayTokens(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return '';
+
+  const cjkCharRe = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+  const noSpaceBeforeRe = /^[!?.,:;)\]\}”’…%]+$/;
+  const noSpaceAfterRe = /[\(\[\{“‘]$/;
+
+  const lines = [];
+  let currentLine = '';
+  let prev = null;
+
+  for (const tok of tokens) {
+    const word = String(tok.text || '').trim();
+    if (!word) continue;
+
+    if (!prev) {
+      currentLine = word;
+      prev = tok;
+      continue;
+    }
+
+    const maxH = Math.max(tok.h, prev.h, 8);
+    const sameRow = Math.abs(tok.cy - prev.cy) <= maxH * 0.85;
+    const wrappedLeft = tok.left < prev.left - 4;
+    const farApart = tok.left - prev.right > Math.max(maxH, 10) * 3.5;
+
+    if (!sameRow || wrappedLeft || farApart) {
+      if (currentLine.trim()) lines.push(currentLine.trim());
+      currentLine = word;
+    } else {
+      const prevLast = currentLine.slice(-1);
+      const nextFirst = word[0];
+      const bothCjk = cjkCharRe.test(prevLast) && cjkCharRe.test(nextFirst);
+      const attachTight = noSpaceBeforeRe.test(word) || noSpaceAfterRe.test(currentLine) || bothCjk;
+      currentLine += attachTight ? word : ` ${word}`;
+    }
+
+    prev = tok;
+  }
+
+  if (currentLine.trim()) lines.push(currentLine.trim());
+  return lines.join('\n').trim();
+}
+
+async function extractImageOverlayOcrText(page) {
+  const result = await page
+    .evaluate((uiNoiseSrc) => {
+      const uiNoiseRe = new RegExp(uiNoiseSrc, 'i');
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+          return false;
+        }
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+
+      const previewImg = Array.from(document.querySelectorAll('img'))
+        .filter((img) => {
+          if (!isVisible(img)) return false;
+          const r = img.getBoundingClientRect();
+          return r.top < 350 && r.width > 80 && r.height > 80 && !img.closest('header, nav, [role="menu"]');
+        })
+        .sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          return rb.width * rb.height - ra.width * ra.height;
+        })[0];
+
+      if (!previewImg) return { hasPreview: false, tokens: [] };
+
+      const imgRect = previewImg.getBoundingClientRect();
+      const tokens = [];
+
+      // Google Lens desktop langsung merender setiap kata OCR sebagai overlay [role="button"]
+      // dengan teks kata di atribut aria-label tepat di atas kotak pratinjau gambar (imgRect).
+      for (const el of document.querySelectorAll('button, [role="button"]')) {
+        if (el.closest('header, nav, [role="menu"], form[role="search"], [role="search"]')) {
+          continue;
+        }
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const insideImg =
+          cx >= imgRect.left - 8 &&
+          cx <= imgRect.right + 8 &&
+          cy >= imgRect.top - 8 &&
+          cy <= imgRect.bottom + 8;
+        if (!insideImg) continue;
+
+        const label = (el.getAttribute('aria-label') || '').trim();
+        const visibleText = (el.innerText || '').trim();
+        if (!label || visibleText) continue;
+        if (uiNoiseRe.test(label)) continue;
+
+        tokens.push({
+          text: label,
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          cx,
+          cy,
+          w: r.width,
+          h: r.height,
+        });
+      }
+
+      return { hasPreview: true, tokens };
+    }, OVERLAY_UI_NOISE_RE.source)
+    .catch(() => ({ hasPreview: false, tokens: [] }));
+
+  return {
+    hasPreview: Boolean(result?.hasPreview),
+    tokenCount: Array.isArray(result?.tokens) ? result.tokens.length : 0,
+    text: joinOcrOverlayTokens(result?.tokens || []),
+  };
+}
+
 async function activateTextModeAndExtractDom(page) {
   if (!/\/search\b/i.test(page.url())) {
     throw new Error(`Bukan halaman hasil pencarian Lens (${page.url()}).`);
@@ -1114,13 +1239,34 @@ async function activateTextModeAndExtractDom(page) {
     await page.waitForTimeout(700);
   }
 
-  // Tunggu agar pratinjau gambar & 2 tombol pojok kanan bawah selesai dirender
-  await page.waitForTimeout(2500);
+  // Tunggu layer overlay OCR Google Lens selesai dirender di atas pratinjau gambar
+  let overlayResult = { hasPreview: false, tokenCount: 0, text: '' };
+  let lastCount = -1;
+  for (let w = 0; w < 8; w++) {
+    await page.waitForTimeout(w === 0 ? 1800 : 500);
+    overlayResult = await extractImageOverlayOcrText(page);
+    if (overlayResult.tokenCount > 0 && overlayResult.tokenCount === lastCount) {
+      break;
+    }
+    lastCount = overlayResult.tokenCount;
+  }
 
-  // 2. Aktifkan mode Pilih teks (OCR) — diverifikasi lewat munculnya tombol Pilih semua / Salin teks
+  // 2. Prioritas utama: baca langsung overlay kata OCR di atas pratinjau gambar (UI Lens Desktop terbaru)
+  if (overlayResult.text) {
+    const cleanedOverlay = stripSearchResultNoise(cleanLensText(overlayResult.text));
+    if (cleanedOverlay) {
+      ui.sub(`Teks OCR diambil langsung dari overlay pratinjau gambar (${overlayResult.tokenCount} token).`);
+      return cleanedOverlay;
+    }
+  }
+
+  // 3. Fallback UI lama: aktifkan mode Pilih teks (OCR) via tombol aksi + Pilih semua / Salin teks
   const ocrActive = await clickPreviewTextActionButton(page);
   if (!ocrActive) {
-    // Jangan ambil teks dari hasil pencarian visual / AI overview: lempar error agar di-retry
+    if (overlayResult.hasPreview) {
+      ui.warn('Pratinjau gambar termuat tetapi tidak ada teks OCR terdeteksi pada gambar ini (0 karakter).');
+      return '';
+    }
     await dumpUpperButtonsDiagnostics(page);
     throw new Error('Mode Pilih teks (OCR) Google Lens tidak berhasil diaktifkan.');
   }
@@ -1134,7 +1280,7 @@ async function activateTextModeAndExtractDom(page) {
     })
     .catch(() => {});
 
-  // 3. Klik "Pilih semua" lalu baca seleksi teks OCR (window.getSelection)
+  // 4. Klik "Pilih semua" lalu baca seleksi teks OCR (window.getSelection)
   let selectionText = '';
   if (await clickButtonByLabel(page, SELECT_ALL_LABEL_SRC)) {
     ui.sub('Tombol "Pilih semua" diklik.');
@@ -1142,7 +1288,7 @@ async function activateTextModeAndExtractDom(page) {
     selectionText = await readSelectionText(page);
   }
 
-  // 4. Klik "Salin teks" / "Copy text" lalu baca clipboard
+  // 5. Klik "Salin teks" / "Copy text" lalu baca clipboard
   let clipboardText = '';
   if (await clickButtonByLabel(page, COPY_TEXT_LABEL_SRC)) {
     ui.sub('Tombol "Salin teks / Copy" diklik, membaca clipboard...');
@@ -1150,7 +1296,7 @@ async function activateTextModeAndExtractDom(page) {
     clipboardText = await readClipboardSafely(page);
   }
 
-  // 5. Fallback DOM: hanya dari panel OCR yang memuat tombol aksi
+  // 6. Fallback DOM: hanya dari panel OCR yang memuat tombol aksi
   const panelText = await extractOcrPanelDom(page);
 
   const pick = [clipboardText, selectionText, panelText]
