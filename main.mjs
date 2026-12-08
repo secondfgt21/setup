@@ -71,12 +71,12 @@ const BOTS = [
   },
   {
     key: '5',
-    aliases: ['bot4', 'clonehub', 'adb'],
+    aliases: ['bot4', 'multicloner', 'cloner', 'adb'],
     label: 'bot4',
     file: 'bot4.mjs',
     defaultArgs: [],
-    title: 'Muse Clone Hub Bulk Bot (ADB / Shizuku)',
-    desc: 'Otomasi cepat registrasi Muse melalui Clone Hub Android via ADB/Shizuku.',
+    title: 'Muse Multi Cloner Bulk Bot (ADB / Shizuku)',
+    desc: 'Otomasi registrasi Muse via pencarian ruang di aplikasi Multi Cloner (ADB/Shizuku).',
   },
   {
     key: '6',

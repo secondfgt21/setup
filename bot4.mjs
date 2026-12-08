@@ -1,15 +1,18 @@
 /**
- * Muse from Meta — Clone Hub Bulk Bot (Fast Mode, ADB / Shizuku)
+ * Muse from Meta — Multi Cloner Bulk Bot (Fast Mode, ADB / Shizuku)
  *
  * Mekanisme:
- *   1. User melakukan clone aplikasi Muse secara manual di Clone Hub terlebih dahulu.
- *   2. User input daftar email (mis. 5 akun) dan nomor halaman awal Muse (mis. 11 -> buka Muse 11 s/d 15).
- *   3. Fase 1: Bot buka Muse #11 .. #15 satu per satu -> isi email -> berhenti di layar OTP.
+ *   1. User melakukan clone aplikasi Muse di aplikasi Multi Cloner terlebih dahulu (bernomor 1, 2, ...).
+ *   2. User input daftar email (mis. 5 akun) dan nomor awal Muse (mis. 21 -> buka Muse 21 s/d 25).
+ *   3. Fase 1: Bot buka Multi Cloner -> tap ikon Search (kaca pembesar) -> ketik angka (mis. 21) ->
+ *      tap Muse pada ruang #21 -> isi email -> berhenti di layar OTP.
  *   4. Fase 2: Bot bawa Termux ke depan -> minta semua OTP sekaligus dipisah koma.
- *   5. Fase 3: Bot buka ulang Muse #11 .. #15 -> isi OTP -> isi profil acak Indonesia
- *      (tgl 1-28, bln 1-12, tahun 2000) -> Konfirmasi -> Gabung daftar tunggu -> muse-berhasil.txt.
+ *   5. Fase 3: Bot buka ulang Muse #21 .. #25 -> isi OTP -> isi profil acak Indonesia
+ *      (tgl 1-28, bln 1-12, tahun 2000; jika kolom nama tidak ada langsung isi tanggal lahir)
+ *      -> Konfirmasi -> Gabung daftar tunggu -> muse-berhasil.txt.
  *
  * Jalankan: node bot4.mjs
+ * Opsional override package Multi Cloner: MULTI_CLONER_PKG=com.example.pkg node bot4.mjs
  */
 
 import fs from 'node:fs';
@@ -18,7 +21,8 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { execFileSync } from 'node:child_process';
 
-const CLONE_HUB_PKG = process.env.CLONE_HUB_PKG || 'com.multibox.clone.hub';
+const MULTI_CLONER_PKG_ENV = process.env.MULTI_CLONER_PKG || process.env.CLONE_HUB_PKG || '';
+const MULTI_CLONER_PKG_CACHE = path.resolve(process.cwd(), '.multi-cloner-pkg');
 const TARGET_BIRTH_YEAR = 2000;
 
 // ============================================================================
@@ -90,8 +94,8 @@ const ui = {
   banner() {
     console.log('');
     console.log(`${C.brightCyan}┌───────────────────────────────────────────────────────────┐${C.reset}`);
-    console.log(`${C.brightCyan}│${C.reset} ${C.bold}${C.white}MUSE FROM META — CLONE HUB BULK BOT (FAST ADB / SHIZUKU)${C.reset}  ${C.brightCyan}│${C.reset}`);
-    console.log(`${C.brightCyan}│${C.reset} ${C.dim}Clone Hub: ${CLONE_HUB_PKG} • Pastikan Proton VPN Aktif${C.reset} ${C.brightCyan}│${C.reset}`);
+    console.log(`${C.brightCyan}│${C.reset} ${C.bold}${C.white}MUSE FROM META — MULTI CLONER BULK BOT (ADB / SHIZUKU)${C.reset}    ${C.brightCyan}│${C.reset}`);
+    console.log(`${C.brightCyan}│${C.reset} ${C.dim}Aplikasi: Multi Cloner • Pastikan Proton VPN Aktif${C.reset}        ${C.brightCyan}│${C.reset}`);
     console.log(`${C.brightCyan}└───────────────────────────────────────────────────────────┘${C.reset}`);
   },
   step(tag, msg) {
@@ -279,24 +283,101 @@ function detectAndroidDriver() {
   );
 }
 
-function resolveCloneHubPackage(driver) {
+function isPackageInstalled(driver, pkg) {
+  if (!pkg) return false;
   try {
-    const out = driver.shell(`pm path ${CLONE_HUB_PKG}`).trim();
-    if (out.includes('package:')) return CLONE_HUB_PKG;
+    const out = driver.shell(`pm path ${pkg}`).trim();
+    return out.includes('package:');
+  } catch {
+    return false;
+  }
+}
+
+async function resolveMultiClonerPackage(driver) {
+  // 1. Cek env override jika diset user
+  if (MULTI_CLONER_PKG_ENV && isPackageInstalled(driver, MULTI_CLONER_PKG_ENV)) {
+    return MULTI_CLONER_PKG_ENV;
+  }
+
+  // 2. Cek cache package hasil deteksi sebelumnya
+  try {
+    if (fs.existsSync(MULTI_CLONER_PKG_CACHE)) {
+      const cached = fs.readFileSync(MULTI_CLONER_PKG_CACHE, 'utf8').trim();
+      if (cached && isPackageInstalled(driver, cached)) {
+        return cached;
+      }
+    }
   } catch {
     // Ignore
   }
+
+  // 3. Cari di daftar aplikasi pihak ketiga terinstal
   try {
-    const list = driver.shell('pm list packages');
-    const matched = list
+    const list = driver.shell('pm list packages -3');
+    const pkgs = list
       .split(/\r?\n/)
       .map((l) => l.replace(/^package:/, '').trim())
-      .find((p) => /clone\.hub|multibox/i.test(p));
-    if (matched) return matched;
+      .filter(Boolean);
+
+    const exactMatch = pkgs.find((p) => /multi.?cloner|multicloner/i.test(p));
+    if (exactMatch) {
+      try {
+        fs.writeFileSync(MULTI_CLONER_PKG_CACHE, exactMatch, 'utf8');
+      } catch {}
+      return exactMatch;
+    }
+
+    const clonerMatch = pkgs.find(
+      (p) => /cloner/i.test(p) && !/clone\.hub|multibox|multispace/i.test(p)
+    );
+    if (clonerMatch) {
+      try {
+        fs.writeFileSync(MULTI_CLONER_PKG_CACHE, clonerMatch, 'utf8');
+      } catch {}
+      return clonerMatch;
+    }
   } catch {
     // Ignore
   }
-  throw new Error(`Aplikasi Clone Hub (${CLONE_HUB_PKG}) belum terinstal di HP!`);
+
+  // 4. Cek apakah jendela Multi Cloner sedang terbuka sekarang
+  const curNodes = await dumpUiNodes(driver);
+  const openNode = curNodes.find((n) => /multi cloner|cari aplikasi\/ruang/i.test(n.label));
+  if (openNode?.pkg && !/launcher|home/i.test(openNode.pkg)) {
+    try {
+      fs.writeFileSync(MULTI_CLONER_PKG_CACHE, openNode.pkg, 'utf8');
+    } catch {}
+    return openNode.pkg;
+  }
+
+  // 5. Fallback: kembali ke Home screen, ketuk ikon "Multi Cloner", lalu baca package aktifnya
+  try {
+    ui.sub('Mendeteksi package Multi Cloner dari layar beranda...');
+    driver.shell('input keyevent 3');
+    await sleep(900);
+    const homeNodes = await dumpUiNodes(driver);
+    const iconNode = homeNodes.find((n) => /^multi cloner$/i.test(n.label.trim()));
+    if (iconNode) {
+      tapCoords(driver, iconNode.cx, Math.max(80, iconNode.cy - 60));
+      await sleep(1800);
+      const appNodes = await dumpUiNodes(driver);
+      const detectedPkg =
+        appNodes.find((n) => /multi cloner|cari aplikasi\/ruang|tambah aplikasi/i.test(n.label))?.pkg ||
+        appNodes.find((n) => n.pkg && !/systemui|launcher|home|termux/i.test(n.pkg))?.pkg;
+      if (detectedPkg) {
+        try {
+          fs.writeFileSync(MULTI_CLONER_PKG_CACHE, detectedPkg, 'utf8');
+        } catch {}
+        return detectedPkg;
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  throw new Error(
+    'Aplikasi Multi Cloner tidak ditemukan. Pastikan terinstal atau jalankan: MULTI_CLONER_PKG=<nama.package> node bot4.mjs'
+  );
 }
 
 function getScreenSize(driver) {
@@ -450,198 +531,274 @@ function captureScreenshot(driver, tag) {
 function saveSuccessRecord(email, profile, cloneNum) {
   const dd = String(profile.day).padStart(2, '0');
   const mm = String(profile.month).padStart(2, '0');
-  const line = `${email} | Clone #${cloneNum} | ${profile.firstName} ${profile.lastName} | ${dd}-${mm}-${profile.year}\n`;
+  const namePart = profile.nameFilled === false ? '' : ` | ${profile.firstName} ${profile.lastName}`;
+  const line = `${email} | Clone #${cloneNum}${namePart} | ${dd}-${mm}-${profile.year}\n`;
   fs.appendFileSync(path.resolve(process.cwd(), 'muse-berhasil.txt'), line, 'utf-8');
 }
 
 // ============================================================================
-// HELPER CLONE HUB: BUKA & NAVIGASI HALAMAN "< X >"
+// HELPER MULTI CLONER: BUKA -> KLIK SEARCH -> KETIK NOMOR -> TAP MUSE #N
 // ============================================================================
-function getCloneHubHeaderInfo(nodes, screen, cloneHubPkg) {
-  const pkgNodes = cloneHubPkg ? nodes.filter((n) => !n.pkg || n.pkg === cloneHubPkg) : nodes;
-  const titleNode = pkgNodes.find((n) => /^clone hub$/i.test(n.text.trim()) && n.cy < screen.height * 0.25);
-
-  const pageCandidates = pkgNodes.filter((n) => {
-    const t = n.text.trim();
-    if (!/^\d{1,3}$/.test(t)) return false;
-    if (titleNode) {
-      return Math.abs(n.cy - titleNode.cy) <= 90 && n.cx > titleNode.bounds.x2 && n.cx <= screen.width * 0.88;
-    }
-    const inHeader = n.cy >= screen.height * 0.045 && n.cy <= screen.height * 0.24 && n.cx >= screen.width * 0.45 && n.cx <= screen.width * 0.88;
-    const inBottomRight = n.cy >= screen.height * 0.78 && n.cx >= screen.width * 0.45;
-    return inHeader || inBottomRight;
+function isMultiClonerSearchScreen(nodes, screen, multiClonerPkg) {
+  const pkgNodes = multiClonerPkg ? nodes.filter((n) => !n.pkg || n.pkg === multiClonerPkg) : nodes;
+  return pkgNodes.some((n) => {
+    if (n.cy >= screen.height * 0.18) return false;
+    return (
+      /EditText/i.test(n.cls) ||
+      /cari aplikasi\/ruang|cari aplikasi|search/i.test(n.label)
+    );
   });
-
-  if (pageCandidates.length === 0) return null;
-  const pageNode = pageCandidates[0];
-  const pageNum = Number(pageNode.text.trim());
-
-  const sameRowNodes = pkgNodes.filter(
-    (n) =>
-      n !== pageNode &&
-      Math.abs(n.cy - pageNode.cy) <= 65 &&
-      n.w >= 14 &&
-      n.w <= 200 &&
-      n.h >= 14 &&
-      n.h <= 200
-  );
-
-  const leftCandidates = sameRowNodes
-    .filter((n) => n.cx < pageNode.cx - 10 && pageNode.cx - n.cx <= 200)
-    .sort((a, b) => (pageNode.cx - a.cx) - (pageNode.cx - b.cx));
-
-  const rightCandidates = sameRowNodes
-    .filter((n) => n.cx > pageNode.cx + 10 && n.cx - pageNode.cx <= 200)
-    .sort((a, b) => (a.cx - pageNode.cx) - (b.cx - pageNode.cx));
-
-  const prevBtn =
-    leftCandidates.find((n) => /prev|left|back|<|◀/i.test(n.desc + n.id + n.text)) ||
-    leftCandidates.find((n) => n.clickable) ||
-    leftCandidates[0] ||
-    null;
-  const nextBtn =
-    rightCandidates.find((n) => /next|right|forward|>|▶/i.test(n.desc + n.id + n.text)) ||
-    rightCandidates.find((n) => n.clickable) ||
-    rightCandidates[0] ||
-    null;
-
-  return { pageNum, pageNode, prevBtn, nextBtn };
 }
 
-function findMuseTileInCloneHub(nodes, screen, cloneHubPkg) {
-  const pkgNodes = cloneHubPkg ? nodes.filter((n) => !n.pkg || n.pkg === cloneHubPkg) : nodes;
-  const museLabel = pkgNodes.find(
+function isMultiClonerMainScreen(nodes, screen, multiClonerPkg) {
+  const pkgNodes = multiClonerPkg ? nodes.filter((n) => !n.pkg || n.pkg === multiClonerPkg) : nodes;
+  return pkgNodes.some(
     (n) =>
-      /^muse(\s*\(\d+\))?$/i.test(n.text.trim()) &&
-      n.cy >= screen.height * 0.12 &&
-      n.cy <= screen.height * 0.90
+      (/multi cloner/i.test(n.label) && n.cy < screen.height * 0.2) ||
+      /tambah aplikasi|aktifkan izin notifikasi/i.test(n.label)
   );
-  if (!museLabel) return null;
+}
 
-  const tileContainer = pkgNodes.find(
-    (n) =>
-      n !== museLabel &&
-      n.w >= 90 &&
-      n.w <= screen.width * 0.35 &&
-      n.h >= 90 &&
-      n.h <= screen.height * 0.25 &&
-      n.bounds.x1 <= museLabel.bounds.x1 + 15 &&
-      n.bounds.x2 >= museLabel.bounds.x2 - 15 &&
-      n.bounds.y1 <= museLabel.bounds.y1 - 25 &&
-      n.bounds.y2 >= museLabel.bounds.y2 - 5
+function findMultiClonerSearchIcon(nodes, screen, multiClonerPkg) {
+  const pkgNodes = multiClonerPkg ? nodes.filter((n) => !n.pkg || n.pkg === multiClonerPkg) : nodes;
+  const titleNode = pkgNodes.find(
+    (n) => /multi cloner/i.test(n.text.trim()) && n.cy < screen.height * 0.2
   );
 
-  const tapX = tileContainer ? tileContainer.cx : museLabel.cx;
-  const tapY = tileContainer
-    ? Math.round(tileContainer.bounds.y1 + tileContainer.h * 0.42)
-    : Math.max(Math.round(screen.height * 0.12), museLabel.bounds.y1 - Math.round(screen.height * 0.028));
+  const headerTop = titleNode ? titleNode.cy - 90 : Math.round(screen.height * 0.03);
+  const headerBottom = titleNode ? titleNode.cy + 90 : Math.round(screen.height * 0.14);
+  const minX = titleNode ? titleNode.bounds.x2 : Math.round(screen.width * 0.35);
 
+  // 1. Cek berdasarkan id / content-desc jika tersedia di XML
+  const explicitSearch = pkgNodes.find(
+    (n) =>
+      n.cy >= headerTop &&
+      n.cy <= headerBottom &&
+      n.cx >= minX &&
+      /search|cari|find|magnif/i.test(`${n.id} ${n.desc} ${n.text}`)
+  );
+  if (explicitSearch) {
+    return { cx: explicitSearch.cx, cy: explicitSearch.cy, source: 'id/desc' };
+  }
+
+  // 2. Di header kanan Multi Cloner terdapat 5 ikon sejajar: Edit, Search (urutan ke-2), QR, Clean, Settings
+  const headerIcons = pkgNodes
+    .filter(
+      (n) =>
+        n.cy >= headerTop &&
+        n.cy <= headerBottom &&
+        n.cx >= minX &&
+        n.w >= 36 &&
+        n.w <= 170 &&
+        n.h >= 36 &&
+        n.h <= 170 &&
+        !/textview/i.test(n.cls)
+    )
+    .sort((a, b) => a.cx - b.cx);
+
+  // Gabungkan node yang terlalu berdekatan (< 30px) agar tidak terhitung ganda
+  const distinctIcons = [];
+  for (const icon of headerIcons) {
+    if (!distinctIcons.some((existing) => Math.abs(existing.cx - icon.cx) < 35)) {
+      distinctIcons.push(icon);
+    }
+  }
+
+  if (distinctIcons.length >= 4) {
+    const searchIcon = distinctIcons[1];
+    return { cx: searchIcon.cx, cy: searchIcon.cy, source: 'header-index-2' };
+  }
+
+  // 3. Fallback koordinat proporsional sesuai posisi ikon kaca pembesar di pict 2 (~58.6% lebar layar)
   return {
-    label: museLabel.text.trim(),
-    cx: tapX,
-    cy: tapY,
+    cx: Math.round(screen.width * 0.586),
+    cy: titleNode ? titleNode.cy : Math.round(screen.height * 0.076),
+    source: 'fallback-coords',
   };
 }
 
-async function openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen) {
-  ui.sub('Membuka jendela Clone Hub...');
+function findMuseCardInMultiCloner(nodes, screen, multiClonerPkg, targetNum) {
+  const pkgNodes = multiClonerPkg ? nodes.filter((n) => !n.pkg || n.pkg === multiClonerPkg) : nodes;
+  const targetStr = String(targetNum);
+
+  // Cari badge nomor ruang yang persis cocok (mis. "21") di area daftar (di bawah bar pencarian)
+  const badgeNodes = pkgNodes
+    .filter(
+      (n) =>
+        n.text.trim() === targetStr &&
+        n.cy >= screen.height * 0.12 &&
+        n.cy <= screen.height * 0.88 &&
+        n.cx <= screen.width * 0.25
+    )
+    .sort((a, b) => a.cy - b.cy);
+
+  const museLabels = pkgNodes.filter(
+    (n) =>
+      /^muse(\s*\(\d+\))?$/i.test(n.text.trim()) &&
+      n.cy >= screen.height * 0.14 &&
+      n.cy <= screen.height * 0.90
+  );
+
+  if (badgeNodes.length > 0) {
+    const badge = badgeNodes[0];
+    // Cari label "Muse" yang berada dalam kartu yang sama tepat di bawah/sekitar badge nomor
+    const matchingMuse =
+      museLabels.find(
+        (m) =>
+          m.bounds.y1 >= badge.bounds.y1 - 20 &&
+          m.cy <= badge.bounds.y1 + Math.round(screen.height * 0.17)
+      ) ||
+      museLabels
+        .slice()
+        .sort((a, b) => Math.abs(a.cy - badge.cy) - Math.abs(b.cy - badge.cy))[0];
+
+    if (matchingMuse) {
+      return {
+        label: matchingMuse.text.trim(),
+        cx: matchingMuse.cx,
+        cy: Math.max(badge.bounds.y1 + 40, matchingMuse.cy - 25),
+      };
+    }
+
+    // Jika teks "Muse" tidak terbaca XML tetapi kartu #21 tampil, ketuk area ikon Muse di kiri kartu #21
+    return {
+      label: `Muse #${targetNum}`,
+      cx: Math.round(screen.width * 0.13),
+      cy: badge.bounds.y1 + Math.round(screen.height * 0.065),
+    };
+  }
+
+  return null;
+}
+
+async function openMultiCloner(driver, multiClonerPkg, mainComponent, screen) {
+  ui.sub('Membuka jendela Multi Cloner...');
   for (let i = 0; i < 3; i++) {
     try {
-      if (cloneHubMainComponent) {
+      if (mainComponent) {
         driver.shell(
-          `am start --activity-single-top --activity-reorder-to-front -n ${cloneHubMainComponent} >/dev/null 2>&1 || monkey -p ${cloneHubPkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`
+          `am start --activity-single-top --activity-reorder-to-front -n ${mainComponent} >/dev/null 2>&1 || monkey -p ${multiClonerPkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`
         );
       } else {
-        driver.shell(`monkey -p ${cloneHubPkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`);
+        driver.shell(`monkey -p ${multiClonerPkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`);
       }
     } catch {
       // Ignore
     }
+
     const ready = await waitForUi(
       driver,
       (nodes) =>
-        Boolean(getCloneHubHeaderInfo(nodes, screen, cloneHubPkg)) ||
-        nodes.some((n) => n.pkg === cloneHubPkg && /clone hub/i.test(n.label)),
+        isMultiClonerSearchScreen(nodes, screen, multiClonerPkg) ||
+        isMultiClonerMainScreen(nodes, screen, multiClonerPkg),
       7000,
       350
     );
     if (ready) return ready.nodes;
   }
-  const shot = captureScreenshot(driver, 'open-clonehub-fail');
-  throw new Error(`Gagal membuka aplikasi Clone Hub.${shot ? ` Screenshot: ${shot}` : ''}`);
+
+  const shot = captureScreenshot(driver, 'open-multicloner-fail');
+  throw new Error(`Gagal membuka aplikasi Multi Cloner.${shot ? ` Screenshot: ${shot}` : ''}`);
 }
 
-async function goToCloneHubPage(driver, cloneHubPkg, screen, targetPage) {
-  let verifiedSingleStep = false;
-  let stuckCount = 0;
-  let lastPageNum = -1;
+async function searchAndOpenMuseInMultiCloner(driver, multiClonerPkg, mainComponent, screen, cloneNum) {
+  let nodes = await openMultiCloner(driver, multiClonerPkg, mainComponent, screen);
 
-  for (let step = 0; step < 30; step++) {
-    const nodes = await dumpUiNodes(driver);
-    const nav = getCloneHubHeaderInfo(nodes, screen, cloneHubPkg);
-    if (!nav) {
-      await sleep(300);
-      continue;
-    }
+  // 1. Jika masih di layar utama Multi Cloner, ketuk ikon Search (kaca pembesar) di pojok kanan atas
+  if (!isMultiClonerSearchScreen(nodes, screen, multiClonerPkg)) {
+    const searchIcon = findMultiClonerSearchIcon(nodes, screen, multiClonerPkg);
+    ui.sub(`Tap ikon Search kaca pembesar (${searchIcon.cx}, ${searchIcon.cy})...`);
+    tapCoords(driver, searchIcon.cx, searchIcon.cy);
 
-    if (step === 0) {
-      ui.sub(`Posisi halaman Clone Hub saat ini: #${nav.pageNum} -> menuju #${targetPage}`);
-    }
-
-    if (nav.pageNum === targetPage) {
-      return { pageNum: nav.pageNum, nodes };
-    }
-
-    if (nav.pageNum === lastPageNum) {
-      stuckCount += 1;
-      if (stuckCount >= 3) {
-        const shot = captureScreenshot(driver, `nav-stuck-p${targetPage}`);
-        throw new Error(
-          `Halaman Clone Hub macet di #${nav.pageNum} saat menuju #${targetPage}.${shot ? ` Screenshot: ${shot}` : ''}`
-        );
-      }
+    const searchWait = await waitForUi(
+      driver,
+      (cur) => isMultiClonerSearchScreen(cur, screen, multiClonerPkg),
+      5000,
+      300
+    );
+    if (searchWait) {
+      nodes = searchWait.nodes;
     } else {
-      stuckCount = 0;
-      if (lastPageNum !== -1) verifiedSingleStep = true;
+      // Fallback tap proporsional jika node pertama meleset
+      const fx = Math.round(screen.width * 0.586);
+      const fy = Math.round(screen.height * 0.076);
+      tapCoords(driver, fx, fy);
+      const retryWait = await waitForUi(
+        driver,
+        (cur) => isMultiClonerSearchScreen(cur, screen, multiClonerPkg),
+        4000,
+        300
+      );
+      if (!retryWait) {
+        const shot = captureScreenshot(driver, `no-search-bar-${cloneNum}`);
+        throw new Error(`Kolom Cari Aplikasi/Ruang tidak muncul.${shot ? ` Screenshot: ${shot}` : ''}`);
+      }
+      nodes = retryWait.nodes;
     }
-    lastPageNum = nav.pageNum;
-
-    const diff = targetPage - nav.pageNum;
-    const btn = diff > 0 ? nav.nextBtn : nav.prevBtn;
-    if (!btn) {
-      const shot = captureScreenshot(driver, `no-arrow-p${targetPage}`);
-      throw new Error(`Tombol "${diff > 0 ? '>' : '<'}" tidak ditemukan di halaman #${nav.pageNum}.${shot ? ` Screenshot: ${shot}` : ''}`);
-    }
-
-    // Tap 1x dulu pada percobaan pertama agar yakin arah tombol benar, baru burst cepat
-    const burst = verifiedSingleStep ? Math.min(Math.abs(diff), 5) : 1;
-    for (let t = 0; t < burst; t++) {
-      tapCoords(driver, btn.cx, btn.cy);
-      if (t < burst - 1) await sleep(150);
-    }
-    await sleep(250);
   }
-  const shot = captureScreenshot(driver, `nav-timeout-p${targetPage}`);
-  throw new Error(`Timeout berpindah ke halaman Clone Hub #${targetPage}.${shot ? ` Screenshot: ${shot}` : ''}`);
+
+  // 2. Jika ada tombol silang (X) untuk hapus pencarian sebelumnya, ketuk terlebih dahulu
+  const clearBtn = nodes.find(
+    (n) =>
+      n.cy < screen.height * 0.16 &&
+      n.cx > screen.width * 0.84 &&
+      (!multiClonerPkg || !n.pkg || n.pkg === multiClonerPkg) &&
+      (n.clickable || /clear|close|hapus|x/i.test(n.id + n.desc + n.text))
+  );
+  if (clearBtn) {
+    tapCoords(driver, clearBtn.cx, clearBtn.cy);
+    await sleep(250);
+    nodes = await dumpUiNodes(driver);
+  }
+
+  // 3. Ketuk kolom EditText pencarian lalu ketik nomor clone (mis. 21)
+  const searchBox = findNode(
+    nodes,
+    (n) =>
+      /EditText/i.test(n.cls) &&
+      n.cy < screen.height * 0.18 &&
+      (!multiClonerPkg || !n.pkg || n.pkg === multiClonerPkg)
+  );
+
+  const targetStr = String(cloneNum);
+  if (searchBox) {
+    const hasExistingValue =
+      Boolean(searchBox.text) && !/cari aplikasi/i.test(searchBox.text.trim());
+    await typeIntoNode(driver, searchBox, targetStr, hasExistingValue);
+  } else {
+    tapCoords(driver, Math.round(screen.width * 0.42), Math.round(screen.height * 0.075));
+    await sleep(250);
+    driver.shell(`input text ${escapeAndroidInputText(targetStr)}`);
+  }
+
+  ui.sub(`Mengetik nomor "${targetStr}" pada pencarian Multi Cloner...`);
+  await sleep(650);
+
+  // 4. Tunggu kartu ruang #targetNum & ikon Muse muncul, lalu klik Muse di ruang tersebut
+  const foundCard = await waitForUi(
+    driver,
+    (cur) => findMuseCardInMultiCloner(cur, screen, multiClonerPkg, cloneNum),
+    6000,
+    350
+  );
+
+  if (!foundCard) {
+    const shot = captureScreenshot(driver, `no-muse-room${cloneNum}`);
+    throw new Error(`Muse nomor #${cloneNum} tidak ditemukan di hasil pencarian Multi Cloner.${shot ? ` Screenshot: ${shot}` : ''}`);
+  }
+
+  const museTile = foundCard.hit;
+  ui.sub(`Tap "${museTile.label}" di ruang #${cloneNum} (${museTile.cx}, ${museTile.cy})...`);
+  tapCoords(driver, museTile.cx, museTile.cy);
+  await sleep(1400);
 }
 
 // ============================================================================
-// FASE 1: BUKA MUSE CLONE -> ISI EMAIL -> SAMPAI MUNCUL KOLOM OTP
+// FASE 1: BUKA MUSE DI MULTI CLONER -> ISI EMAIL -> SAMPAI MUNCUL KOLOM OTP
 // ============================================================================
-async function openMuseCloneAndFillEmailUntilOtp(driver, cloneHubPkg, cloneHubMainComponent, screen, clonePage, email, idx, total) {
-  ui.step(`EMAIL ${idx + 1}/${total}`, `Buka Muse halaman #${clonePage} -> isi ${email}...`);
-  await openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen);
-  const pageState = await goToCloneHubPage(driver, cloneHubPkg, screen, clonePage);
-
-  const museTile = findMuseTileInCloneHub(pageState.nodes, screen, cloneHubPkg);
-  if (!museTile) {
-    const shot = captureScreenshot(driver, `no-muse-page${clonePage}`);
-    throw new Error(`Ikon Muse di halaman #${clonePage} tidak ditemukan.${shot ? ` Screenshot: ${shot}` : ''}`);
-  }
-
-  ui.sub(`Tap ikon "${museTile.label}" di halaman #${clonePage} (${museTile.cx}, ${museTile.cy})...`);
-  tapCoords(driver, museTile.cx, museTile.cy);
-  await sleep(1200);
+async function openMuseCloneAndFillEmailUntilOtp(driver, multiClonerPkg, mainComponent, screen, clonePage, email, idx, total) {
+  ui.step(`EMAIL ${idx + 1}/${total}`, `Cari & buka Muse #${clonePage} -> isi ${email}...`);
+  await searchAndOpenMuseInMultiCloner(driver, multiClonerPkg, mainComponent, screen, clonePage);
 
   const emailPromptRegex = /email|surel|masukkan email|enter.*email/i;
   let emailBox = null;
@@ -745,8 +902,8 @@ async function selectDropdownInApk(driver, screen, triggerRegex, optionRegex, sc
 
 async function completeMuseCloneOtpAndWaitlist(
   driver,
-  cloneHubPkg,
-  cloneHubMainComponent,
+  multiClonerPkg,
+  multiClonerMainComponent,
   screen,
   clonePage,
   email,
@@ -755,17 +912,8 @@ async function completeMuseCloneOtpAndWaitlist(
   idx,
   total
 ) {
-  ui.step(`OTP ${idx + 1}/${total}`, `Buka Muse halaman #${clonePage} -> kirim OTP ${otp} (${email})...`);
-  await openCloneHub(driver, cloneHubPkg, cloneHubMainComponent, screen);
-  const pageState = await goToCloneHubPage(driver, cloneHubPkg, screen, clonePage);
-
-  const museTile = findMuseTileInCloneHub(pageState.nodes, screen, cloneHubPkg);
-  if (!museTile) {
-    throw new Error(`Ikon Muse di halaman #${clonePage} tidak ditemukan.`);
-  }
-  ui.sub(`Tap ikon "${museTile.label}" di halaman #${clonePage}...`);
-  tapCoords(driver, museTile.cx, museTile.cy);
-  await sleep(1000);
+  ui.step(`OTP ${idx + 1}/${total}`, `Cari & buka Muse #${clonePage} -> kirim OTP ${otp} (${email})...`);
+  await searchAndOpenMuseInMultiCloner(driver, multiClonerPkg, multiClonerMainComponent, screen, clonePage);
 
   let nodesOtp = [];
   for (let w = 0; w < 14; w++) {
@@ -808,7 +956,7 @@ async function completeMuseCloneOtpAndWaitlist(
     const curNodes = await dumpUiNodes(driver);
     if (
       curNodes.some((n) =>
-        /selesaikan pembuatan akun|finish creating your account|nama depan|first name|gabung ke daftar tunggu|anda dalam daftar tunggu/i.test(
+        /selesaikan pembuatan akun|finish creating your account|nama depan|first name|ulang tahun|birthday|gabung ke daftar tunggu|anda dalam daftar tunggu/i.test(
           n.label
         )
       )
@@ -831,7 +979,7 @@ async function completeMuseCloneOtpAndWaitlist(
     driver,
     (nodes) =>
       nodes.some((n) =>
-        /selesaikan pembuatan akun|finish creating your account|nama depan|first name|gabung ke daftar tunggu|join the waitlist|anda dalam daftar tunggu|you['’]?re on the waitlist/i.test(
+        /selesaikan pembuatan akun|finish creating your account|nama depan|first name|ulang tahun|birthday|gabung ke daftar tunggu|join the waitlist|anda dalam daftar tunggu|you['’]?re on the waitlist/i.test(
           n.label
         )
       ),
@@ -850,17 +998,32 @@ async function completeMuseCloneOtpAndWaitlist(
   );
 
   if (!alreadyAtWaitlist) {
-    ui.sub(
-      `[Muse #${clonePage}] Profil: ${profile.firstName} ${profile.lastName} | ${profile.day}-${profile.month}-${profile.year}`
+    const editFields = findAllNodes(
+      postOtp.nodes,
+      (n) =>
+        /EditText/i.test(n.cls) &&
+        !/hari|day|bulan|month|tahun|year|tanggal|date/i.test(n.label)
     );
-    const editFields = findAllNodes(postOtp.nodes, (n) => /EditText/i.test(n.cls));
-    if (editFields.length < 2) {
-      const shot = captureScreenshot(driver, `clone${clonePage}-inputs`);
-      throw new Error(`Kolom Nama depan / belakang tidak ditemukan.${shot ? ` Screenshot: ${shot}` : ''}`);
-    }
 
-    await typeIntoNode(driver, editFields[0], profile.firstName, true);
-    await typeIntoNode(driver, editFields[1], profile.lastName, true);
+    if (editFields.length >= 2) {
+      profile.nameFilled = true;
+      ui.sub(
+        `[Muse #${clonePage}] Profil: ${profile.firstName} ${profile.lastName} | ${profile.day}-${profile.month}-${profile.year}`
+      );
+      await typeIntoNode(driver, editFields[0], profile.firstName, true);
+      await typeIntoNode(driver, editFields[1], profile.lastName, true);
+    } else if (editFields.length === 1) {
+      profile.nameFilled = true;
+      ui.sub(
+        `[Muse #${clonePage}] Nama: ${profile.firstName} ${profile.lastName} | ${profile.day}-${profile.month}-${profile.year}`
+      );
+      await typeIntoNode(driver, editFields[0], `${profile.firstName} ${profile.lastName}`, true);
+    } else {
+      profile.nameFilled = false;
+      ui.sub(
+        `[Muse #${clonePage}] Kolom nama tidak ada — langsung isi tanggal lahir: ${profile.day}-${profile.month}-${profile.year}`
+      );
+    }
 
     const mMeta = MONTH_META[profile.month];
     await selectDropdownInApk(driver, screen, /^(?:hari|day|[1-9]|[12]\d|3[01])$/i, new RegExp(`^0?${profile.day}$`, 'i'), 4);
@@ -875,7 +1038,7 @@ async function completeMuseCloneOtpAndWaitlist(
 
     const nodesBeforeSubmit = await dumpUiNodes(driver);
     const submitProfileBtn = findNode(nodesBeforeSubmit, (n) =>
-      /^\s*(konfirmasi|confirm|simpan|save|daftar|sign up)\s*$/i.test(n.label)
+      /^\s*(konfirmasi|confirm|simpan|save|daftar|sign up|lanjut|lanjutkan|continue|berikutnya|next)\s*$/i.test(n.label)
     );
     if (!submitProfileBtn) {
       const shot = captureScreenshot(driver, `clone${clonePage}-confirm`);
@@ -936,8 +1099,8 @@ async function main() {
   const driver = detectAndroidDriver();
   ui.ok(`Terhubung ke Android via ${driver.mode.toUpperCase()} (${driver.serial})`);
 
-  const cloneHubPkg = resolveCloneHubPackage(driver);
-  ui.ok(`Clone Hub terdeteksi: ${cloneHubPkg}`);
+  const multiClonerPkg = await resolveMultiClonerPackage(driver);
+  ui.ok(`Multi Cloner terdeteksi: ${multiClonerPkg}`);
 
   const screen = getScreenSize(driver);
   ui.sub(`Resolusi layar HP: ${screen.width}x${screen.height}`);
@@ -969,23 +1132,23 @@ async function main() {
     throw new Error('Email belum dimasukkan.');
   }
 
-  // 2. Input halaman awal Clone Hub
+  // 2. Input nomor awal Muse di Multi Cloner (contoh: 21)
   let startPage = 0;
   while (!Number.isInteger(startPage) || startPage < 1) {
     const startPageRaw = await promptInput(
-      `${C.brightCyan}👉 Mulai dari Muse halaman berapa di Clone Hub? (contoh: 11): ${C.reset}`
+      `${C.brightCyan}👉 Mulai dari Muse nomor berapa di Multi Cloner? (contoh: 21): ${C.reset}`
     );
     const n = Number(startPageRaw);
     if (Number.isInteger(n) && n >= 1) {
       startPage = n;
     } else {
-      ui.warn('Masukkan angka halaman yang valid (minimal 1, misal 11).');
+      ui.warn('Masukkan angka ruang yang valid (minimal 1, misal 21).');
     }
   }
 
   const endPage = startPage + emails.length - 1;
   const pageRangeText = emails.length === 1 ? `#${startPage}` : `#${startPage} s/d #${endPage}`;
-  ui.ok(`Target: ${emails.length} akun -> Muse halaman ${pageRangeText}`);
+  ui.ok(`Target: ${emails.length} akun -> Muse Multi Cloner ${pageRangeText}`);
 
   const jobs = emails.map((email, i) => ({
     index: i,
@@ -996,26 +1159,26 @@ async function main() {
     status: 'pending',
   }));
 
-  // Ambil komponen utama Clone Hub agar balik ke halaman Clone Hub lebih cepat
-  await openCloneHub(driver, cloneHubPkg, '', screen);
-  let cloneHubMainComponent = '';
+  // Ambil komponen utama Multi Cloner agar balik ke jendela Multi Cloner lebih cepat
+  await openMultiCloner(driver, multiClonerPkg, '', screen);
+  let multiClonerMainComponent = '';
   try {
     const focusOut = driver.shell('dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true');
-    const compMatch = focusOut.match(new RegExp(`(${cloneHubPkg.replace(/\./g, '\\.')}/[^\\s}]+)`));
-    if (compMatch) cloneHubMainComponent = compMatch[1];
+    const compMatch = focusOut.match(new RegExp(`(${multiClonerPkg.replace(/\./g, '\\.')}/[^\\s}]+)`));
+    if (compMatch) multiClonerMainComponent = compMatch[1];
   } catch {
     // Ignore
   }
 
-  // FASE 1: Buka Muse #startPage .. #endPage -> isi email -> tunggu sampai layar OTP
-  ui.step('FASE 1', `Membuka Muse ${pageRangeText} & mengirim email hingga layar OTP...`);
+  // FASE 1: Buka Multi Cloner -> search & buka Muse #startPage .. #endPage -> isi email -> layar OTP
+  ui.step('FASE 1', `Membuka Muse ${pageRangeText} via pencarian Multi Cloner & mengirim email...`);
   const otpPendingJobs = [];
   for (const job of jobs) {
     try {
       job.otpNodes = await openMuseCloneAndFillEmailUntilOtp(
         driver,
-        cloneHubPkg,
-        cloneHubMainComponent,
+        multiClonerPkg,
+        multiClonerMainComponent,
         screen,
         job.clonePage,
         job.email,
@@ -1037,7 +1200,7 @@ async function main() {
   // FASE 2: Bawa Termux ke depan & minta semua OTP sekaligus dipisah koma
   try {
     driver.shell(
-      `cmd notification post -S bigtext -t "Muse Clone Hub Butuh OTP" "muse_bulk_otp" "Masukkan ${otpPendingJobs.length} OTP di Termux." >/dev/null 2>&1 || true`
+      `cmd notification post -S bigtext -t "Muse Multi Cloner Butuh OTP" "muse_bulk_otp" "Masukkan ${otpPendingJobs.length} OTP di Termux." >/dev/null 2>&1 || true`
     );
     driver.shell('am start --activity-reorder-to-front -n com.termux/.app.TermuxActivity >/dev/null 2>&1 || true');
   } catch {
@@ -1072,8 +1235,8 @@ async function main() {
     try {
       await completeMuseCloneOtpAndWaitlist(
         driver,
-        cloneHubPkg,
-        cloneHubMainComponent,
+        multiClonerPkg,
+        multiClonerMainComponent,
         screen,
         job.clonePage,
         job.email,
