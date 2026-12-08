@@ -77,9 +77,10 @@ const SIGNIN_RESPONSE_URL_REGEX =
   /\/_\/signin\/|\/AccountsSignInUi\/data\/batchexecute|\/v3\/signin\/challenge\/(pwd|recaptcha|captcha)/i;
 
 // ============================================================================
-// TERMINAL FORMATTING HELPERS
+// TERMINAL FORMATTING & LIVE BATCH RENDERER
 // ============================================================================
 const USE_COLOR = !process.env.NO_COLOR;
+const IS_TTY = Boolean(process.stdout.isTTY);
 const C = {
   reset: USE_COLOR ? '\x1b[0m' : '',
   bold: USE_COLOR ? '\x1b[1m' : '',
@@ -92,6 +93,7 @@ const C = {
   brightYellow: USE_COLOR ? '\x1b[93m' : '',
   red: USE_COLOR ? '\x1b[31m' : '',
   brightRed: USE_COLOR ? '\x1b[91m' : '',
+  blue: USE_COLOR ? '\x1b[34m' : '',
   white: USE_COLOR ? '\x1b[97m' : '',
 };
 
@@ -111,26 +113,113 @@ function formatDuration(ms) {
   return `${m}m ${s}s`;
 }
 
-function logItemResult(idx, total, workerId, email, status, elapsedMs, reason) {
-  const ts = `${C.dim}[${nowTime()}]${C.reset}`;
-  const progress = `${C.cyan}[${idx + 1}/${total}]${C.reset}`;
-  const worker = `${C.bold}${C.brightCyan}[W${workerId}]${C.reset}`;
-  const dur = formatDuration(elapsedMs);
+function clipPlain(str, maxLen) {
+  const s = String(str || '');
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, Math.max(1, maxLen - 1))}…`;
+}
 
-  let statusText;
-  if (status === 'LIVE') {
-    statusText = `${C.brightGreen}✔ LIVE${C.reset}`;
-  } else if (status === 'ERROR') {
-    statusText = `${C.brightRed}✖ ERROR${C.reset}`;
-  } else {
-    statusText = `${C.brightRed}✖ DIE${C.reset}`;
+function clipAnsiLine(ansiStr, maxCols) {
+  if (!IS_TTY || !maxCols || maxCols < 20) return ansiStr;
+  let visible = 0;
+  let out = '';
+  let i = 0;
+  let truncated = false;
+  while (i < ansiStr.length) {
+    if (ansiStr[i] === '\x1b' && ansiStr[i + 1] === '[') {
+      const mIdx = ansiStr.indexOf('m', i);
+      if (mIdx !== -1) {
+        out += ansiStr.slice(i, mIdx + 1);
+        i = mIdx + 1;
+        continue;
+      }
+    }
+    if (visible >= maxCols - 1) {
+      truncated = true;
+      break;
+    }
+    out += ansiStr[i];
+    visible += 1;
+    i += 1;
+  }
+  if (truncated) {
+    return `${out}…${C.reset}`;
+  }
+  return out;
+}
+
+function createBatchDisplay(sessionNum, startIdx, batchEmails, totalEmails) {
+  const startNum = startIdx + 1;
+  const endNum = startIdx + batchEmails.length;
+  const headerText = `sesi ${sessionNum} (${startNum}-${endNum} / ${totalEmails})`;
+  const rows = batchEmails.map((email, i) => ({
+    workerLabel: `W${i + 1}`,
+    email,
+    status: `${C.dim}⏳ Menunggu giliran...${C.reset}`,
+  }));
+
+  let renderedOnce = false;
+  const totalLines = rows.length + 2; // header + N workers + separator
+
+  function formatRowLine(row) {
+    const wTag = `${C.bold}${C.brightCyan}${row.workerLabel}${C.reset}`;
+    const mail = `${C.white}${row.email}${C.reset}`;
+    return `${wTag} ${C.dim}|${C.reset} ${mail} ${C.dim}|${C.reset} ${row.status}`;
   }
 
-  console.log(`${ts} ${progress} ${worker} ${C.white}${email}${C.reset} -> ${statusText} ${C.dim}(${dur})${C.reset} - ${reason}`);
+  function renderInPlace() {
+    if (!IS_TTY) return;
+    const cols = Math.max(36, (process.stdout.columns || 80) - 1);
+    const lines = [
+      clipAnsiLine(`${C.bold}${C.brightCyan}${headerText}${C.reset}`, cols),
+      ...rows.map((r) => clipAnsiLine(formatRowLine(r), cols)),
+      `${C.dim}----------------${C.reset}`,
+    ];
+
+    let buf = '';
+    if (renderedOnce) {
+      buf += `\x1b[${totalLines}A\r`;
+    }
+    for (const line of lines) {
+      buf += `\x1b[2K${line}\n`;
+    }
+    renderedOnce = true;
+    process.stdout.write(buf);
+  }
+
+  return {
+    init() {
+      if (IS_TTY) {
+        process.stdout.write('\x1b[?25l');
+        renderInPlace();
+      } else {
+        console.log(`${C.bold}${C.brightCyan}${headerText}${C.reset}`);
+      }
+    },
+    setWorkerStatus(workerIdx, statusText) {
+      rows[workerIdx].status = statusText;
+      if (IS_TTY) {
+        renderInPlace();
+      }
+    },
+    emitNonTtyFinal(workerIdx) {
+      if (!IS_TTY) {
+        console.log(formatRowLine(rows[workerIdx]));
+      }
+    },
+    finish() {
+      if (IS_TTY) {
+        renderInPlace();
+        process.stdout.write('\x1b[?25h');
+      } else {
+        console.log(`${C.dim}----------------${C.reset}`);
+      }
+    },
+  };
 }
 
 // ============================================================================
-// CHROMIUM & FILE HELPERS
+// CHROMIUM & FILE QUEUE MANAGER (LIVE.TXT / DIE.TXT / EMAILS.TXT)
 // ============================================================================
 function resolveChromiumExecutable() {
   const candidates = [
@@ -409,23 +498,23 @@ function startOutcomeWaiter(page, timeoutMs) {
 
       const url = res.url().toLowerCase();
       if (url.includes('/challenge/pwd')) {
-        return { status: 'live', reason: 'Kolom password tersedia (response)' };
+        return { status: 'live', reason: 'Password tersedia' };
       }
       if (url.includes('/challenge/recaptcha') || url.includes('/challenge/captcha')) {
-        return { status: 'die', reason: 'Terkena verifikasi Captcha (reCAPTCHA)' };
+        return { status: 'die', reason: 'Captcha' };
       }
 
       const body = await res.text().catch(() => '');
       if (!body) continue;
 
       if (ACCOUNT_INVALID_REGEX.test(body)) {
-        return { status: 'die', reason: 'Email tidak ditemukan atau dinonaktifkan (response)' };
+        return { status: 'die', reason: 'Tidak ditemukan' };
       }
       if (CAPTCHA_TEXT_REGEX.test(body) || /\/challenge\/recaptcha\b/i.test(body)) {
-        return { status: 'die', reason: 'Terkena verifikasi Captcha (response)' };
+        return { status: 'die', reason: 'Captcha' };
       }
       if (/\/challenge\/pwd\b/i.test(body)) {
-        return { status: 'live', reason: 'Kolom password tersedia (response)' };
+        return { status: 'live', reason: 'Password tersedia' };
       }
     }
     return neverSettle;
@@ -434,9 +523,9 @@ function startOutcomeWaiter(page, timeoutMs) {
   const timeoutPromise = new Promise((resolve) => {
     timer = setTimeout(() => {
       resolve({
-        status: 'die',
+        status: 'timeout',
         isTimeout: true,
-        reason: `Timeout menunggu respons Google (${page.url().split('?')[0]})`,
+        reason: 'Timeout menunggu respons Google',
       });
     }, timeoutMs);
     if (timer.unref) timer.unref();
@@ -446,19 +535,19 @@ function startOutcomeWaiter(page, timeoutMs) {
     responseWaiter,
     mapRacer(pwdLoc.waitFor({ state: 'visible', timeout: timeoutMs }), () => ({
       status: 'live',
-      reason: 'Kolom password tersedia',
+      reason: 'Password tersedia',
     })),
     mapRacer(captchaLoc.waitFor({ state: 'visible', timeout: timeoutMs }), () => ({
       status: 'die',
-      reason: 'Terkena verifikasi Captcha (Saya bukan robot)',
+      reason: 'Captcha',
     })),
     mapRacer(captchaTextLoc.waitFor({ state: 'visible', timeout: timeoutMs }), () => ({
       status: 'die',
-      reason: 'Terkena verifikasi Captcha (Saya bukan robot)',
+      reason: 'Captcha',
     })),
     mapRacer(invalidLoc.waitFor({ state: 'visible', timeout: timeoutMs }), () => ({
       status: 'die',
-      reason: 'Email tidak ditemukan atau dinonaktifkan',
+      reason: 'Tidak ditemukan',
     })),
     timeoutPromise,
   ]).finally(() => {
@@ -497,7 +586,6 @@ async function checkEmailStatus(page, email) {
     await input.fill(email, { timeout: 8000 });
   }
 
-  // Mulai pantau respons & locator sebelum submit agar respons cepat tidak terlewat
   const outcomePromise = startOutcomeWaiter(page, CHECK_TIMEOUT_MS);
 
   const nextBtn = page.locator(NEXT_BTN_SELECTOR).first();
@@ -515,7 +603,7 @@ async function checkEmailStatus(page, email) {
 }
 
 // ============================================================================
-// MAIN WORKER POOL RUNNER
+// MAIN BATCH WORKER RUNNER (SESI 1, SESI 2, ...)
 // ============================================================================
 async function main() {
   const { filePath, emails, rawLines } = loadEmailList();
@@ -528,15 +616,15 @@ async function main() {
   const fileManager = createQueueFileManager(filePath, rawLines, livePath, diePath);
 
   const activeConcurrency = Math.min(CONCURRENCY, emails.length);
+  const totalSessions = Math.ceil(emails.length / activeConcurrency);
 
   console.log(
-    `${C.dim}[${nowTime()}]${C.reset} ${C.brightCyan}▶${C.reset} Mulai cek ${C.white}${emails.length}${C.reset} email (${sourceFileName}) | ${C.brightCyan}${activeConcurrency} worker${C.reset}`
+    `${C.dim}[${nowTime()}]${C.reset} ${C.brightCyan}▶${C.reset} Mulai cek ${C.white}${emails.length}${C.reset} email (${sourceFileName}) | ${C.brightCyan}${activeConcurrency} worker/sesi${C.reset} (${totalSessions} sesi)`
   );
 
   const browserManager = createBrowserManager(executablePath);
   await browserManager.init();
 
-  let nextIndex = 0;
   let liveCount = 0;
   let dieCount = 0;
   let errorCount = 0;
@@ -545,8 +633,11 @@ async function main() {
   const handleSignal = async (signal) => {
     if (interrupted) return;
     interrupted = true;
+    if (IS_TTY) {
+      process.stdout.write('\x1b[?25h');
+    }
     console.log(
-      `${C.dim}[${nowTime()}]${C.reset} ${C.brightYellow}⚠${C.reset} Dihentikan (${signal}) | LIVE: ${liveCount} | DIE: ${dieCount} | ERROR/RETRY: ${errorCount}`
+      `\n${C.dim}[${nowTime()}]${C.reset} ${C.brightYellow}⚠${C.reset} Dihentikan (${signal}) | LIVE: ${liveCount} | DIE: ${dieCount} | TIMEOUT/ERROR: ${errorCount}`
     );
     await fileManager.flush();
     await browserManager.close();
@@ -555,98 +646,104 @@ async function main() {
   process.on('SIGINT', handleSignal);
   process.on('SIGTERM', handleSignal);
 
-  async function runWorker(workerId) {
-    while (!interrupted) {
-      const idx = nextIndex;
-      if (idx >= emails.length) break;
-      nextIndex += 1;
+  async function processOneItem(email, workerIdx, display) {
+    const itemStart = Date.now();
+    let context = null;
+    let page = null;
+    let leased = false;
+    let finalLine = `${C.brightRed}✖ ERROR${C.reset} -> Tetap di ${sourceFileName}`;
 
-      const email = emails[idx];
-      const itemStart = Date.now();
+    try {
+      // Step 1: Membuka sesi bersih baru
+      display.setWorkerStatus(workerIdx, `${C.brightCyan}▶${C.reset} Membuka sesi bersih baru...`);
+      const browser = await browserManager.acquireLease();
+      leased = true;
 
-      let context = null;
-      let page = null;
-      let leased = false;
+      context = await browser.newContext({
+        locale: 'id-ID',
+        viewport: { width: 1280, height: 900 },
+        userAgent:
+          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      });
 
-      try {
-        const browser = await browserManager.acquireLease();
-        leased = true;
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      });
 
-        context = await browser.newContext({
-          locale: 'id-ID',
-          viewport: { width: 1280, height: 900 },
-          userAgent:
-            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        });
-
-        await context.addInitScript(() => {
-          Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-        });
-
-        await context.route('**/*', (route) => {
-          if (BLOCKED_RESOURCE_TYPES.has(route.request().resourceType())) {
-            return route.abort();
-          }
-          return route.continue();
-        });
-
-        page = await context.newPage();
-        page.setDefaultTimeout(CHECK_TIMEOUT_MS);
-
-        const result = await checkEmailStatus(page, email);
-        const elapsedMs = Date.now() - itemStart;
-
-        if (result.status === 'live') {
-          await fileManager.recordResult(email, 'LIVE');
-          liveCount += 1;
-          logItemResult(idx, emails.length, workerId, email, 'LIVE', elapsedMs, result.reason);
-        } else if (result.isTimeout) {
-          errorCount += 1;
-          logItemResult(
-            idx,
-            emails.length,
-            workerId,
-            email,
-            'ERROR',
-            elapsedMs,
-            `${result.reason} (tetap di ${sourceFileName})`
-          );
-        } else {
-          await fileManager.recordResult(email, 'DIE');
-          dieCount += 1;
-          logItemResult(idx, emails.length, workerId, email, 'DIE', elapsedMs, result.reason);
+      await context.route('**/*', (route) => {
+        if (BLOCKED_RESOURCE_TYPES.has(route.request().resourceType())) {
+          return route.abort();
         }
-      } catch (err) {
-        const elapsedMs = Date.now() - itemStart;
+        return route.continue();
+      });
+
+      page = await context.newPage();
+      page.setDefaultTimeout(CHECK_TIMEOUT_MS);
+
+      // Step 2: Mengecek status email
+      display.setWorkerStatus(workerIdx, `${C.blue}⏳${C.reset} Mengecek status email...`);
+      const result = await checkEmailStatus(page, email);
+      const dur = formatDuration(Date.now() - itemStart);
+
+      // Step 3: Update file & tampilkan hasil sementara
+      if (result.status === 'live') {
+        await fileManager.recordResult(email, 'LIVE');
+        liveCount += 1;
+        finalLine = `${C.brightGreen}✔ LIVE (${dur})${C.reset} ${C.dim}-> live.txt${C.reset}`;
+      } else if (result.isTimeout || result.status === 'timeout') {
         errorCount += 1;
-        logItemResult(
-          idx,
-          emails.length,
-          workerId,
-          email,
-          'ERROR',
-          elapsedMs,
-          `${err.message} (tetap di ${sourceFileName})`
-        );
-      } finally {
-        if (page) {
-          await page.close().catch(() => {});
-        }
-        if (context) {
-          await context.close().catch(() => {});
-        }
-        if (leased) {
-          browserManager.releaseLease();
-        }
+        finalLine = `${C.brightYellow}⚠ TIMEOUT (${dur})${C.reset} ${C.dim}-> Tetap di ${sourceFileName}${C.reset}`;
+      } else {
+        await fileManager.recordResult(email, 'DIE');
+        dieCount += 1;
+        finalLine = `${C.brightRed}✖ DIE (${dur})${C.reset} - ${result.reason} ${C.dim}-> die.txt${C.reset}`;
       }
+      display.setWorkerStatus(workerIdx, finalLine);
+    } catch (err) {
+      const dur = formatDuration(Date.now() - itemStart);
+      errorCount += 1;
+      const shortErr = clipPlain(String(err?.message || 'Unknown error').split('\n')[0], 34);
+      finalLine = `${C.brightRed}✖ ERROR (${dur})${C.reset} - ${shortErr} ${C.dim}-> Tetap di ${sourceFileName}${C.reset}`;
+      display.setWorkerStatus(workerIdx, finalLine);
+    } finally {
+      // Step 4: Menutup & menghapus sesi lalu tampilkan status akhir
+      display.setWorkerStatus(workerIdx, `${C.cyan}🧹${C.reset} ${C.dim}Menutup & menghapus sesi...${C.reset}`);
+      if (page) {
+        await page.close().catch(() => {});
+      }
+      if (context) {
+        await context.close().catch(() => {});
+      }
+      if (leased) {
+        browserManager.releaseLease();
+      }
+      display.setWorkerStatus(workerIdx, finalLine);
+      display.emitNonTtyFinal(workerIdx);
     }
   }
 
   try {
-    const workers = Array.from({ length: activeConcurrency }, (_, i) => runWorker(i + 1));
-    await Promise.all(workers);
+    for (let s = 0; s < totalSessions; s++) {
+      if (interrupted) break;
+
+      const batchStart = s * activeConcurrency;
+      const batchEmails = emails.slice(batchStart, batchStart + activeConcurrency);
+      const display = createBatchDisplay(s + 1, batchStart, batchEmails, emails.length);
+
+      display.init();
+      try {
+        await Promise.all(
+          batchEmails.map((email, workerIdx) => processOneItem(email, workerIdx, display))
+        );
+      } finally {
+        display.finish();
+      }
+    }
     await fileManager.flush();
   } finally {
+    if (IS_TTY) {
+      process.stdout.write('\x1b[?25h');
+    }
     process.off('SIGINT', handleSignal);
     process.off('SIGTERM', handleSignal);
     await browserManager.close();
@@ -655,11 +752,14 @@ async function main() {
   const totalChecked = liveCount + dieCount + errorCount;
   const remaining = fileManager.remainingCount();
   console.log(
-    `${C.dim}[${nowTime()}]${C.reset} ${C.brightGreen}✔${C.reset} Selesai: ${totalChecked}/${emails.length} diproses (${formatDuration(Date.now() - startedAt)}) | ${C.brightGreen}LIVE: ${liveCount}${C.reset} (live.txt) | ${C.brightRed}DIE: ${dieCount}${C.reset} (die.txt) | ${C.brightYellow}ERROR/TIMEOUT: ${errorCount}${C.reset} (sisa ${remaining} di ${sourceFileName})`
+    `${C.dim}[${nowTime()}]${C.reset} ${C.brightGreen}✔${C.reset} Selesai: ${totalChecked}/${emails.length} diproses (${formatDuration(Date.now() - startedAt)}) | ${C.brightGreen}LIVE: ${liveCount}${C.reset} (live.txt) | ${C.brightRed}DIE: ${dieCount}${C.reset} (die.txt) | ${C.brightYellow}TIMEOUT/ERROR: ${errorCount}${C.reset} (sisa ${remaining} di ${sourceFileName})`
   );
 }
 
 main().catch((err) => {
+  if (IS_TTY) {
+    process.stdout.write('\x1b[?25h');
+  }
   console.error(`${C.dim}[${nowTime()}]${C.reset} ${C.brightRed}✖ Fatal error: ${err.message}${C.reset}`);
   process.exit(1);
 });
