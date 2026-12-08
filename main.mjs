@@ -142,12 +142,23 @@ function renderMenu() {
 }
 
 function askLine(question) {
+  if (typeof process.stdin.resume === 'function') {
+    process.stdin.resume();
+  }
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
   });
   return new Promise((resolve) => {
+    let settled = false;
+    rl.on('close', () => {
+      if (!settled) {
+        settled = true;
+        resolve('');
+      }
+    });
     rl.question(question, (answer) => {
+      settled = true;
       rl.close();
       resolve(String(answer || '').trim());
     });

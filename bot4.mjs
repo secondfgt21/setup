@@ -21,7 +21,8 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { execFileSync } from 'node:child_process';
 
-const MULTI_CLONER_PKG_ENV = process.env.MULTI_CLONER_PKG || process.env.CLONE_HUB_PKG || '';
+const DEFAULT_MULTI_CLONER_PKG = 'com.multiaccounts.cloneapps';
+const MULTI_CLONER_PKG_ENV = process.env.MULTI_CLONER_PKG || '';
 const MULTI_CLONER_PKG_CACHE = path.resolve(process.cwd(), '.multi-cloner-pkg');
 const TARGET_BIRTH_YEAR = 2000;
 
@@ -120,12 +121,23 @@ function sleep(ms) {
 }
 
 function promptInput(question) {
+  if (typeof process.stdin.resume === 'function') {
+    process.stdin.resume();
+  }
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
   });
   return new Promise((resolve) => {
+    let settled = false;
+    rl.on('close', () => {
+      if (!settled) {
+        settled = true;
+        resolve('');
+      }
+    });
     rl.question(question, (answer) => {
+      settled = true;
       rl.close();
       resolve(String(answer || '').trim());
     });
@@ -340,11 +352,17 @@ async function resolveMultiClonerPackage(driver) {
     return MULTI_CLONER_PKG_ENV;
   }
 
-  // 2. Cek cache package hasil deteksi sebelumnya
+  // 2. Prioritaskan package resmi Multi Cloner (com.multiaccounts.cloneapps)
+  if (isPackageInstalled(driver, DEFAULT_MULTI_CLONER_PKG)) {
+    saveMultiClonerPkgCache(DEFAULT_MULTI_CLONER_PKG);
+    return DEFAULT_MULTI_CLONER_PKG;
+  }
+
+  // 3. Cek cache package hasil deteksi sebelumnya (abaikan Clone Hub agar tidak tertukar)
   try {
     if (fs.existsSync(MULTI_CLONER_PKG_CACHE)) {
       const cached = fs.readFileSync(MULTI_CLONER_PKG_CACHE, 'utf8').trim();
-      if (cached && isPackageInstalled(driver, cached)) {
+      if (cached && !/clone\.hub|multibox/i.test(cached) && isPackageInstalled(driver, cached)) {
         return cached;
       }
     }
@@ -352,9 +370,11 @@ async function resolveMultiClonerPackage(driver) {
     // Ignore
   }
 
-  // 3. Cari di daftar aplikasi pihak ketiga terinstal
+  // 4. Cari di daftar aplikasi pihak ketiga terinstal
   const thirdPartyPkgs = listThirdPartyPackages(driver);
-  const exactMatch = thirdPartyPkgs.find((p) => /multi.?cloner|multicloner/i.test(p));
+  const exactMatch = thirdPartyPkgs.find((p) =>
+    /multiaccounts\.cloneapps|cloneapps|multi.?cloner|multicloner/i.test(p)
+  );
   if (exactMatch) {
     saveMultiClonerPkgCache(exactMatch);
     return exactMatch;
@@ -719,11 +739,12 @@ function findMuseCardInMultiCloner(nodes, screen, multiClonerPkg, targetNum) {
   const pkgNodes = multiClonerPkg ? nodes.filter((n) => !n.pkg || n.pkg === multiClonerPkg) : nodes;
   const targetStr = String(targetNum);
 
-  // Cari badge nomor ruang yang persis cocok (mis. "21") di area daftar (di bawah bar pencarian)
+  // Cari badge nomor ruang yang persis cocok (mis. "21" atau "#21") di area daftar (di bawah bar pencarian)
+  const badgeRegex = new RegExp(`^#?\\s*${targetStr}$`);
   const badgeNodes = pkgNodes
     .filter(
       (n) =>
-        n.text.trim() === targetStr &&
+        (badgeRegex.test(n.text.trim()) || badgeRegex.test(n.desc.trim())) &&
         n.cy >= screen.height * 0.12 &&
         n.cy <= screen.height * 0.88 &&
         n.cx <= screen.width * 0.25
@@ -1203,35 +1224,56 @@ async function main() {
   const screen = getScreenSize(driver);
   ui.sub(`Resolusi layar HP: ${screen.width}x${screen.height}`);
 
-  // 1. Input daftar email
-  const rawArg = process.argv.slice(2).join(' ').trim();
-  const emailInput =
-    rawArg ||
-    (await promptInput(
-      `\n${C.brightCyan}👉 Masukkan email (pisah koma untuk bulk, atau file .txt): ${C.reset}`
-    ));
-
-  let emails = [];
-  const possibleFile = path.resolve(process.cwd(), emailInput);
-  if (emailInput && !emailInput.includes('@') && fs.existsSync(possibleFile) && fs.statSync(possibleFile).isFile()) {
-    emails = fs
-      .readFileSync(possibleFile, 'utf8')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && l.includes('@'));
-  } else {
-    emails = emailInput
-      .split(/[\s,]+/)
-      .map((e) => e.replace(/^[:;.\s]+|[:;\s]+$/g, '').trim())
-      .filter((e) => e && e.includes('@'));
+  // 1. Pisahkan argumen CLI (email/file vs nomor mulai) agar tidak salah lompati prompt
+  const cliTokens = process.argv.slice(2).map((t) => String(t || '').trim()).filter(Boolean);
+  let argStartPage = 0;
+  const emailArgTokens = [];
+  for (const tok of cliTokens) {
+    if (/^\d+$/.test(tok) && !argStartPage) {
+      const n = Number(tok);
+      if (Number.isInteger(n) && n >= 1) {
+        argStartPage = n;
+        continue;
+      }
+    }
+    emailArgTokens.push(tok);
   }
 
-  if (emails.length === 0) {
-    throw new Error('Email belum dimasukkan.');
+  let emails = [];
+  while (emails.length === 0) {
+    const emailInput =
+      emailArgTokens.length > 0
+        ? emailArgTokens.splice(0, emailArgTokens.length).join(' ')
+        : await promptInput(
+            `\n${C.brightCyan}👉 Masukkan email (pisah koma untuk bulk, atau file .txt): ${C.reset}`
+          );
+
+    if (!emailInput) {
+      ui.warn('Email belum dimasukkan. Silakan isi minimal 1 email.');
+      continue;
+    }
+
+    const possibleFile = path.resolve(process.cwd(), emailInput);
+    if (!emailInput.includes('@') && fs.existsSync(possibleFile) && fs.statSync(possibleFile).isFile()) {
+      emails = fs
+        .readFileSync(possibleFile, 'utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && l.includes('@'));
+    } else {
+      emails = emailInput
+        .split(/[\s,]+/)
+        .map((e) => e.replace(/^[:;.\s]+|[:;\s]+$/g, '').trim())
+        .filter((e) => e && e.includes('@'));
+    }
+
+    if (emails.length === 0) {
+      ui.warn('Format email tidak valid atau file .txt kosong. Contoh: a@gmail.com,b@gmail.com');
+    }
   }
 
   // 2. Input nomor awal Muse di Multi Cloner (contoh: 21)
-  let startPage = 0;
+  let startPage = argStartPage;
   while (!Number.isInteger(startPage) || startPage < 1) {
     const startPageRaw = await promptInput(
       `${C.brightCyan}👉 Mulai dari Muse nomor berapa di Multi Cloner? (contoh: 21): ${C.reset}`
