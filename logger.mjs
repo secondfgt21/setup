@@ -1,16 +1,17 @@
+const USE_COLOR = !process.env.NO_COLOR;
 const C = {
-  reset: '\x1b[0m',
-  bold: '\x1b[1m',
-  dim: '\x1b[2m',
-  red: '\x1b[31m',
-  green: '\x1b[32m',
-  yellow: '\x1b[33m',
-  blue: '\x1b[34m',
-  cyan: '\x1b[36m',
-  brightRed: '\x1b[91m',
-  brightGreen: '\x1b[92m',
-  brightYellow: '\x1b[93m',
-  brightCyan: '\x1b[96m',
+  reset: USE_COLOR ? '\x1b[0m' : '',
+  bold: USE_COLOR ? '\x1b[1m' : '',
+  dim: USE_COLOR ? '\x1b[2m' : '',
+  red: USE_COLOR ? '\x1b[31m' : '',
+  green: USE_COLOR ? '\x1b[32m' : '',
+  yellow: USE_COLOR ? '\x1b[33m' : '',
+  blue: USE_COLOR ? '\x1b[34m' : '',
+  cyan: USE_COLOR ? '\x1b[36m' : '',
+  brightRed: USE_COLOR ? '\x1b[91m' : '',
+  brightGreen: USE_COLOR ? '\x1b[92m' : '',
+  brightYellow: USE_COLOR ? '\x1b[93m' : '',
+  brightCyan: USE_COLOR ? '\x1b[96m' : '',
 };
 
 function getTimestamp() {
@@ -55,6 +56,9 @@ export function createLogger(botName, defaultTarget = 'SYSTEM') {
     },
     info(message, target) {
       console.log(`${formatPrefix(target)} ${C.dim}ℹ ${message}${C.reset}`);
+    },
+    cleanup(message, target) {
+      console.log(`${formatPrefix(target)} ${C.cyan}🧹${C.reset} ${C.dim}${message}${C.reset}`);
     },
   };
 }
