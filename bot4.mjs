@@ -683,55 +683,77 @@ function findMultiClonerSearchIcon(nodes, screen, multiClonerPkg) {
     (n) => /multi cloner/i.test(n.text.trim()) && n.cy < screen.height * 0.2
   );
 
-  const headerTop = titleNode ? titleNode.cy - 90 : Math.round(screen.height * 0.03);
+  const headerTop = titleNode ? Math.max(0, titleNode.cy - 90) : Math.round(screen.height * 0.03);
   const headerBottom = titleNode ? titleNode.cy + 90 : Math.round(screen.height * 0.14);
-  const minX = titleNode ? titleNode.bounds.x2 : Math.round(screen.width * 0.35);
+  const headerCy = titleNode ? titleNode.cy : Math.round(screen.height * 0.076);
+  const targetSearchX = Math.round(screen.width * 0.583);
+  // Jangan pakai titleNode.bounds.x2 karena TextView judul bisa melebar menutupi ikon Edit/Search
+  const minX = Math.round(screen.width * 0.38);
+  const searchMinX = Math.round(screen.width * 0.50);
+  const searchMaxX = Math.round(screen.width * 0.66);
 
-  // 1. Cek berdasarkan id / content-desc jika tersedia di XML
+  // 1. Cek berdasarkan id / content-desc jika tersedia di XML (pastikan bukan ikon clean/qr/setting/edit)
   const explicitSearch = pkgNodes.find(
     (n) =>
       n.cy >= headerTop &&
       n.cy <= headerBottom &&
       n.cx >= minX &&
-      /search|cari|find|magnif/i.test(`${n.id} ${n.desc} ${n.text}`)
+      n.cx <= searchMaxX &&
+      /search|cari|find|magnif/i.test(`${n.id} ${n.desc} ${n.text}`) &&
+      !/clean|clear|cache|broom|sapu|brush|qr|scan|setting|edit|ubah/i.test(`${n.id} ${n.desc} ${n.text}`)
   );
   if (explicitSearch) {
-    return { cx: explicitSearch.cx, cy: explicitSearch.cy, source: 'id/desc' };
+    return { cx: explicitSearch.cx, cy: explicitSearch.cy, headerCy, source: 'id/desc' };
   }
 
-  // 2. Di header kanan Multi Cloner terdapat 5 ikon sejajar: Edit, Search (urutan ke-2), QR, Clean, Settings
+  // 2. Di header kanan Multi Cloner terdapat 5 ikon sejajar:
+  //    [0] Edit (~46.3%), [1] Search (~58.3%), [2] QR (~70.4%), [3] Clean/Sapu (~82.4%), [4] Settings (~94.0%)
   const headerIcons = pkgNodes
     .filter(
       (n) =>
         n.cy >= headerTop &&
         n.cy <= headerBottom &&
         n.cx >= minX &&
-        n.w >= 36 &&
-        n.w <= 170 &&
-        n.h >= 36 &&
-        n.h <= 170 &&
+        n.w >= 32 &&
+        n.w <= 190 &&
+        n.h >= 32 &&
+        n.h <= 190 &&
         !/textview/i.test(n.cls)
     )
     .sort((a, b) => a.cx - b.cx);
 
-  // Gabungkan node yang terlalu berdekatan (< 30px) agar tidak terhitung ganda
+  // Gabungkan node yang terlalu berdekatan (< 45px) agar container & ImageView tidak terhitung ganda
   const distinctIcons = [];
   for (const icon of headerIcons) {
-    if (!distinctIcons.some((existing) => Math.abs(existing.cx - icon.cx) < 35)) {
+    if (!distinctIcons.some((existing) => Math.abs(existing.cx - icon.cx) < 45)) {
       distinctIcons.push(icon);
     }
   }
 
-  if (distinctIcons.length >= 4) {
+  // Jika semua 5 ikon header terdeteksi rapi, urutan ke-2 (index 1) berada di zona 50%-66%
+  if (
+    distinctIcons.length === 5 &&
+    distinctIcons[1].cx >= searchMinX &&
+    distinctIcons[1].cx <= searchMaxX
+  ) {
     const searchIcon = distinctIcons[1];
-    return { cx: searchIcon.cx, cy: searchIcon.cy, source: 'header-index-2' };
+    return { cx: searchIcon.cx, cy: searchIcon.cy, headerCy, source: 'header-5-index-2' };
   }
 
-  // 3. Fallback koordinat proporsional sesuai posisi ikon kaca pembesar di pict 2 (~58.6% lebar layar)
+  // Jika tidak tepat 5 node (mis. sebagian ikon tergabung), pilih ikon yang berada di zona kaca pembesar (50%-66%)
+  const searchZoneIcon = distinctIcons
+    .filter((n) => n.cx >= searchMinX && n.cx <= searchMaxX)
+    .sort((a, b) => Math.abs(a.cx - targetSearchX) - Math.abs(b.cx - targetSearchX))[0];
+  if (searchZoneIcon) {
+    return { cx: searchZoneIcon.cx, cy: searchZoneIcon.cy, headerCy, source: 'search-zone-x' };
+  }
+
+  // 3. Fallback koordinat persis posisi ikon kaca pembesar di pict 2 (~58.3% lebar layar)
   return {
-    cx: Math.round(screen.width * 0.586),
-    cy: titleNode ? titleNode.cy : Math.round(screen.height * 0.076),
-    source: 'fallback-coords',
+    cx: targetSearchX,
+    cy: headerCy,
+    headerCy,
+    source: 'exact-header-ratio',
   };
 }
 
@@ -826,26 +848,31 @@ async function searchAndOpenMuseInMultiCloner(driver, multiClonerPkg, mainCompon
   // 1. Jika masih di layar utama Multi Cloner, ketuk ikon Search (kaca pembesar) di pojok kanan atas
   if (!isMultiClonerSearchScreen(nodes, screen, multiClonerPkg)) {
     const searchIcon = findMultiClonerSearchIcon(nodes, screen, multiClonerPkg);
-    ui.sub(`Tap ikon Search kaca pembesar (${searchIcon.cx}, ${searchIcon.cy})...`);
+    ui.sub(`Tap ikon Search kaca pembesar (${searchIcon.cx}, ${searchIcon.cy}) [${searchIcon.source}]...`);
     tapCoords(driver, searchIcon.cx, searchIcon.cy);
 
     const searchWait = await waitForUi(
       driver,
       (cur) => isMultiClonerSearchScreen(cur, screen, multiClonerPkg),
-      5000,
+      4500,
       300
     );
     if (searchWait) {
       nodes = searchWait.nodes;
     } else {
-      // Fallback tap proporsional jika node pertama meleset
-      const fx = Math.round(screen.width * 0.586);
-      const fy = Math.round(screen.height * 0.076);
+      // Jika tidak sengaja membuka menu lain (misal cache/qr/settings), tekan Back lalu tap koordinat kaca pembesar
+      if (!isMultiClonerMainScreen(await dumpUiNodes(driver), screen, multiClonerPkg)) {
+        driver.shell('input keyevent 4');
+        await sleep(500);
+      }
+      const fx = Math.round(screen.width * 0.583);
+      const fy = searchIcon.headerCy || Math.round(screen.height * 0.076);
+      ui.sub(`Retry tap ikon Search kaca pembesar (${fx}, ${fy})...`);
       tapCoords(driver, fx, fy);
       const retryWait = await waitForUi(
         driver,
         (cur) => isMultiClonerSearchScreen(cur, screen, multiClonerPkg),
-        4000,
+        4500,
         300
       );
       if (!retryWait) {
