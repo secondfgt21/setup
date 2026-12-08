@@ -417,7 +417,8 @@ async function typeHuman(locator, text, delayMs = 42) {
 function saveSuccessRecord(email, profile) {
   const dd = String(profile.day).padStart(2, '0');
   const mm = String(profile.month).padStart(2, '0');
-  const line = `${email} | ${profile.firstName} ${profile.lastName} | ${dd}-${mm}-${profile.year}\n`;
+  const namePart = profile.nameFilled === false ? '' : ` | ${profile.firstName} ${profile.lastName}`;
+  const line = `${email}${namePart} | ${dd}-${mm}-${profile.year}\n`;
   const outPath = path.resolve(process.cwd(), 'muse-berhasil.txt');
   fs.appendFileSync(outPath, line, 'utf-8');
 }
@@ -942,12 +943,10 @@ async function completeProfileAndWaitlist(session) {
     ));
 
   if (!alreadyAtWaitlistScreen) {
-    ui.botSub(
-      index,
-      `Mengisi profil: ${profile.firstName} ${profile.lastName} | Tgl: ${profile.day}-${profile.month}-${profile.year}`
-    );
+    // 1. Cek kolom Nama depan & Nama belakang (opsional — lewati jika form hanya meminta tanggal lahir)
+    const nonDateNameInputSelector =
+      'input[type="text"]:not([role="combobox"]):not([aria-haspopup]):not([readonly]):not([aria-label*="hari" i]):not([aria-label*="day" i]):not([aria-label*="bulan" i]):not([aria-label*="month" i]):not([aria-label*="tahun" i]):not([aria-label*="year" i]):not([aria-label*="tanggal" i]):not([aria-label*="date" i]), input:not([type]):not([role="combobox"]):not([aria-haspopup]):not([readonly]):not([aria-label*="hari" i]):not([aria-label*="day" i]):not([aria-label*="bulan" i]):not([aria-label*="month" i]):not([aria-label*="tahun" i]):not([aria-label*="year" i]):not([aria-label*="tanggal" i]):not([aria-label*="date" i])';
 
-    // 1. Isi Nama depan & Nama belakang
     const firstNameInput =
       (await findVisibleLocatorInAllFrames(page, (scope) =>
         scope.locator(
@@ -955,7 +954,7 @@ async function completeProfileAndWaitlist(session) {
         )
       )) ||
       (await findVisibleLocatorInAllFrames(page, (scope) =>
-        scope.locator('input[type="text"], input:not([type])').nth(0)
+        scope.locator(nonDateNameInputSelector).nth(0)
       ));
 
     const lastNameInput =
@@ -965,35 +964,57 @@ async function completeProfileAndWaitlist(session) {
         )
       )) ||
       (await findVisibleLocatorInAllFrames(page, (scope) =>
-        scope.locator('input[type="text"], input:not([type])').nth(1)
+        scope.locator(nonDateNameInputSelector).nth(1)
       ));
 
-    if (!firstNameInput || !lastNameInput) {
-      throw new Error('Kolom Nama depan / Nama belakang tidak ditemukan.');
+    if (firstNameInput && lastNameInput) {
+      profile.nameFilled = true;
+      ui.botSub(
+        index,
+        `Mengisi profil: ${profile.firstName} ${profile.lastName} | Tgl: ${profile.day}-${profile.month}-${profile.year}`
+      );
+      await typeHuman(firstNameInput.locator, profile.firstName, 45);
+      await page.waitForTimeout(300);
+
+      await typeHuman(lastNameInput.locator, profile.lastName, 45);
+      await page.waitForTimeout(350);
+    } else if (firstNameInput) {
+      profile.nameFilled = true;
+      ui.botSub(
+        index,
+        `Mengisi nama: ${profile.firstName} ${profile.lastName} | Tgl: ${profile.day}-${profile.month}-${profile.year}`
+      );
+      await typeHuman(firstNameInput.locator, `${profile.firstName} ${profile.lastName}`, 45);
+      await page.waitForTimeout(350);
+    } else {
+      profile.nameFilled = false;
+      ui.botSub(
+        index,
+        `Kolom nama tidak ada — langsung mengisi tanggal lahir: ${profile.day}-${profile.month}-${profile.year}`
+      );
     }
-
-    await typeHuman(firstNameInput.locator, profile.firstName, 45);
-    await page.waitForTimeout(300);
-
-    await typeHuman(lastNameInput.locator, profile.lastName, 45);
-    await page.waitForTimeout(350);
 
     // 2. Atur Ulang tahun: Hari (1-28), Bulan (1-12), Tahun (2000)
     await selectBirthdayField(page, 'day', profile.day);
     await selectBirthdayField(page, 'month', profile.month);
     await selectBirthdayField(page, 'year', profile.year);
     await page.waitForTimeout(400);
-    ui.botOk(index, `Data profil & ulang tahun (${profile.day}/${profile.month}/${profile.year}) terisi`);
+    ui.botOk(
+      index,
+      profile.nameFilled
+        ? `Data profil & ulang tahun (${profile.day}/${profile.month}/${profile.year}) terisi`
+        : `Tanggal lahir (${profile.day}/${profile.month}/${profile.year}) terisi`
+    );
 
     // 3. Klik Konfirmasi
     const confirmBtn =
       (await findVisibleLocatorInAllFrames(page, (scope) =>
         scope.locator('button, [role="button"], input[type="submit"]').filter({
-          hasText: /^\s*(konfirmasi|confirm|simpan|save|daftar|sign up|lanjut|continue)\s*$/i,
+          hasText: /^\s*(konfirmasi|confirm|simpan|save|daftar|sign up|lanjut|lanjutkan|berikutnya|next|kirim|submit|selesai|done|continue)\s*$/i,
         })
       )) ||
       (await findVisibleLocatorInAllFrames(page, (scope) =>
-        scope.locator('button, [role="button"]').filter({ hasText: /konfirmasi|confirm/i })
+        scope.locator('button, [role="button"]').filter({ hasText: /konfirmasi|confirm|lanjut|continue/i })
       ));
 
     if (!confirmBtn) {
