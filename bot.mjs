@@ -24,8 +24,6 @@ if (process.platform === 'android') {
 }
 
 const { chromium } = await import('playwright-core');
-import { initVpnSession } from './vpn.mjs';
-import { resolveDeviceProfile } from './device-profile.mjs';
 
 const SETTINGS_URL = 'https://payments.google.com/gp/w/u/0/home/settings';
 const HEADLESS = true;
@@ -1184,7 +1182,7 @@ async function cleanupGoogleFamily(page, accountLabel, getPassword, getOtp, getC
   return { removed: removedCount };
 }
 
-async function processAccount(account, index, total, stats, vpn) {
+async function processAccount(account, index, total, stats) {
   const accountStart = Date.now();
   let parsedAccount;
   try {
@@ -1210,48 +1208,31 @@ async function processAccount(account, index, total, stats, vpn) {
   ui.spin(`Menyiapkan browser Chromium untuk akun #${index + 1}...`);
 
   const executablePath = resolveChromiumExecutable();
-  const device = resolveDeviceProfile(executablePath, {
-    layout: process.env.DEVICE_LAYOUT || 'mobile',
-    locale: BROWSER_LOCALE,
-    log: ui,
+  const browser = await chromium.launch({
+    executablePath,
+    headless: HEADLESS,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--no-zygote',
+      '--disable-blink-features=AutomationControlled',
+      '--disable-popup-blocking',
+      '--window-size=1280,900',
+    ],
   });
-  const baseLaunchArgs = [
-    '--no-sandbox',
-    '--disable-setuid-sandbox',
-    '--disable-dev-shm-usage',
-    '--disable-gpu',
-    '--no-zygote',
-    '--disable-blink-features=AutomationControlled',
-    '--disable-popup-blocking',
-    `--lang=${device.locale}`,
-    `--window-size=${device.viewport.width},${device.viewport.height}`,
-  ];
-  const launchOpts = vpn
-    ? vpn.getLaunchOptions({
-        executablePath,
-        headless: HEADLESS,
-        args: baseLaunchArgs,
-      })
-    : {
-        executablePath,
-        headless: HEADLESS,
-        args: baseLaunchArgs,
-      };
-  const browser = await chromium.launch(launchOpts);
 
-  const context = await browser.newContext(
-    device.getContextOptions({
-      permissions: useWebsiteTab ? ['clipboard-read', 'clipboard-write'] : [],
-    })
-  );
-
-  if (vpn) {
-    await vpn.verifyBrowserIp(context);
-  }
-
-  await device.applyStealth(context);
+  const context = await browser.newContext({
+    locale: BROWSER_LOCALE,
+    viewport: { width: 1280, height: 900 },
+    permissions: useWebsiteTab ? ['clipboard-read', 'clipboard-write'] : [],
+    userAgent:
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  });
 
   await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     // Tangkap teks yang disalin website lewat navigator.clipboard.writeText / execCommand
     // agar selalu terbaca di Chromium headless Termux tanpa bergantung clipboard OS.
     window.__lastCopiedText = '';
@@ -1972,23 +1953,16 @@ async function main() {
   };
   const startedAt = Date.now();
 
-  ui.banner(accounts.length);
-
-  const vpn = await initVpnSession(ui);
-
-  process.on('SIGINT', async () => {
+  process.on('SIGINT', () => {
     ui.stopSpin();
     ui.warn('Proses dihentikan oleh pengguna (SIGINT).');
-    await vpn.close();
     process.exit(130);
   });
 
-  try {
-    for (let i = 0; i < accounts.length; i++) {
-      await processAccount(accounts[i], i, accounts.length, stats, vpn);
-    }
-  } finally {
-    await vpn.close();
+  ui.banner(accounts.length);
+
+  for (let i = 0; i < accounts.length; i++) {
+    await processAccount(accounts[i], i, accounts.length, stats);
   }
 
   ui.summary(accounts.length, stats, Date.now() - startedAt);

@@ -12,8 +12,6 @@ if (process.platform === 'android') {
 }
 
 const { chromium } = await import('playwright-core');
-import { initVpnSession } from './vpn.mjs';
-import { resolveDeviceProfile } from './device-profile.mjs';
 
 const TARGET_URL =
   'https://accounts.google.com/v3/signin/challenge/pwd?TL=AAxq8ntbx332yw4K3k6EYfzGgTlj2HOHKIz0ixov9d5QmPfp1O9GxPg8eawWdFqo&checkConnection=youtube%3A295&checkedDomains=youtube&cid=1&continue=https%3A%2F%2Fplay.google.com%2Fweb%2Fstore%2Fpaymentmethods%3Fpli%3D1&dsh=S1578366593%3A1795129437713684&flowEntry=AddSession&flowName=GlifWebSignIn&pstMsg=1&service=googleplay';
@@ -494,35 +492,32 @@ async function main() {
   const startedAt = Date.now();
 
   ui.banner(path.basename(filePath), emails.length);
-  const device = resolveDeviceProfile(executablePath, {
-    layout: process.env.DEVICE_LAYOUT || 'mobile',
-    locale: 'id-ID',
-    log: ui,
-  });
-  const vpn = await initVpnSession(ui);
   ui.spin('Meluncurkan browser Chromium (1 sesi cepat)...');
 
-  const browser = await chromium.launch(
-    vpn.getLaunchOptions({
-      executablePath,
-      headless: HEADLESS,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--no-zygote',
-        '--disable-blink-features=AutomationControlled',
-        `--lang=${device.locale}`,
-        `--window-size=${device.viewport.width},${device.viewport.height}`,
-      ],
-    })
-  );
+  const browser = await chromium.launch({
+    executablePath,
+    headless: HEADLESS,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--no-zygote',
+      '--disable-blink-features=AutomationControlled',
+      '--window-size=1280,900',
+    ],
+  });
 
-  const context = await browser.newContext(device.getContextOptions());
+  const context = await browser.newContext({
+    locale: 'id-ID',
+    viewport: { width: 1280, height: 900 },
+    userAgent:
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  });
 
-  await vpn.verifyBrowserIp(context);
-  await device.applyStealth(context);
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  });
 
   const page = await context.newPage();
   page.setDefaultTimeout(25000);
@@ -531,12 +526,11 @@ async function main() {
   const dieList = [];
   let interrupted = false;
 
-  const onSigInt = async () => {
+  const onSigInt = () => {
     interrupted = true;
     ui.stopSpin();
     ui.warn('Dihentikan oleh pengguna (SIGINT). Menyimpan hasil sementara...');
     saveResults(liveList, dieList);
-    await vpn.close();
     ui.summary(liveList.length + dieList.length, emails.length, liveList.length, dieList.length, Date.now() - startedAt);
     process.exit(130);
   };
@@ -576,7 +570,6 @@ async function main() {
     ui.stopSpin();
     await context.close().catch(() => {});
     await browser.close().catch(() => {});
-    await vpn.close();
   }
 
   ui.summary(liveList.length + dieList.length, emails.length, liveList.length, dieList.length, Date.now() - startedAt);

@@ -14,8 +14,6 @@ if (process.platform === 'android') {
 }
 
 const { chromium } = await import('playwright-core');
-import { initVpnSession } from './vpn.mjs';
-import { resolveDeviceProfile } from './device-profile.mjs';
 
 const PASSWORD_CHANGE_URL =
   'https://myaccount.google.com/signinoptions/password?gar=WzIxXQ&continue=https://myaccount.google.com/security?gar%3DWzIxXQ%26hl%3Did%26utm_source%3DOGB%26utm_medium%3Dact&rapt=AEjHL4OYqrWy2dI3rucTXe9HArW_l_VsfoWqVRNxKMTNALcpMg2qVmvVRmUkZC9IhK7WGzvHyDZ-FXUxcapmLMNw68YeMjjwc7lNfjRNKPCjQ2JLLc5DiMw';
@@ -1023,7 +1021,7 @@ async function rotateAuthenticator(page, getPassword, getOtp, googleClockOffsetF
 // ============================================================================
 // PROCESS ACCOUNT: LOGIN, CHANGE PASSWORD & ROTATE AUTHENTICATOR
 // ============================================================================
-async function processAccount(account, index, total, stats, vpn) {
+async function processAccount(account, index, total, stats) {
   const accountStart = Date.now();
   let parsedAccount;
   try {
@@ -1047,12 +1045,7 @@ async function processAccount(account, index, total, stats, vpn) {
   ui.spin(`Menyiapkan browser Chromium untuk ${accountLabel}...`);
 
   const executablePath = resolveChromiumExecutable();
-  const device = resolveDeviceProfile(executablePath, {
-    layout: process.env.DEVICE_LAYOUT || 'mobile',
-    locale: BROWSER_LOCALE,
-    log: ui,
-  });
-  const baseLaunch = {
+  const browser = await chromium.launch({
     executablePath,
     headless: HEADLESS,
     args: [
@@ -1063,25 +1056,20 @@ async function processAccount(account, index, total, stats, vpn) {
       '--no-zygote',
       '--disable-blink-features=AutomationControlled',
       '--disable-popup-blocking',
-      `--lang=${device.locale}`,
-      `--window-size=${device.viewport.width},${device.viewport.height}`,
+      '--window-size=1280,900',
     ],
-  };
-  const browser = await chromium.launch(vpn ? vpn.getLaunchOptions(baseLaunch) : baseLaunch);
+  });
 
-  const context = await browser.newContext(
-    device.getContextOptions({
-      permissions: useWebsiteTab ? ['clipboard-read', 'clipboard-write'] : [],
-    })
-  );
-
-  if (vpn) {
-    await vpn.verifyBrowserIp(context);
-  }
-
-  await device.applyStealth(context);
+  const context = await browser.newContext({
+    locale: BROWSER_LOCALE,
+    viewport: { width: 1280, height: 900 },
+    permissions: useWebsiteTab ? ['clipboard-read', 'clipboard-write'] : [],
+    userAgent:
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  });
 
   await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     window.__lastCopiedText = '';
     if (navigator.clipboard && navigator.clipboard.writeText) {
       const origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
@@ -1372,23 +1360,16 @@ async function main() {
   const stats = { success: 0, failed: 0 };
   const startedAt = Date.now();
 
-  ui.banner(accounts.length);
-
-  const vpn = await initVpnSession(ui);
-
-  process.on('SIGINT', async () => {
+  process.on('SIGINT', () => {
     ui.stopSpin();
     ui.warn('Dihentikan oleh pengguna (SIGINT).');
-    await vpn.close();
     process.exit(130);
   });
 
-  try {
-    for (let i = 0; i < accounts.length; i++) {
-      await processAccount(accounts[i], i, accounts.length, stats, vpn);
-    }
-  } finally {
-    await vpn.close();
+  ui.banner(accounts.length);
+
+  for (let i = 0; i < accounts.length; i++) {
+    await processAccount(accounts[i], i, accounts.length, stats);
   }
 
   ui.summary(accounts.length, stats, Date.now() - startedAt);
