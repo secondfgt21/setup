@@ -41,9 +41,6 @@ function loadDotEnv() {
 loadDotEnv();
 
 const { chromium } = await import('playwright-core');
-import { createLogger } from './logger.mjs';
-
-const log = createLogger('BOT2');
 
 const TARGET_URL =
   'https://accounts.google.com/v3/signin/challenge/pwd?TL=AAxq8ntbx332yw4K3k6EYfzGgTlj2HOHKIz0ixov9d5QmPfp1O9GxPg8eawWdFqo&checkConnection=youtube%3A295&checkedDomains=youtube&cid=1&continue=https%3A%2F%2Fplay.google.com%2Fweb%2Fstore%2Fpaymentmethods%3Fpli%3D1&dsh=S1578366593%3A1795129437713684&flowEntry=AddSession&flowName=GlifWebSignIn&pstMsg=1&service=googleplay';
@@ -98,6 +95,14 @@ const C = {
   white: USE_COLOR ? '\x1b[97m' : '',
 };
 
+function nowTime() {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
 function formatDuration(ms) {
   const sec = Math.max(0, ms / 1000);
   if (sec < 60) return `${sec.toFixed(1)}s`;
@@ -106,27 +111,22 @@ function formatDuration(ms) {
   return `${m}m ${s}s`;
 }
 
-function stripAnsi(str) {
-  return String(str || '').replace(/\x1b\[[0-9;]*m/g, '');
-}
+function logItemResult(idx, total, workerId, email, status, elapsedMs, reason) {
+  const ts = `${C.dim}[${nowTime()}]${C.reset}`;
+  const progress = `${C.cyan}[${idx + 1}/${total}]${C.reset}`;
+  const worker = `${C.bold}${C.brightCyan}[W${workerId}]${C.reset}`;
+  const dur = formatDuration(elapsedMs);
 
-function printBox(lines, borderColor = C.cyan) {
-  const cols = process.stdout.columns || 58;
-  const w = Math.max(40, Math.min(cols - 2, 68));
-  const inner = w - 4;
-  console.log(`\n${borderColor}┌${'─'.repeat(w - 2)}┐${C.reset}`);
-  for (const raw of lines) {
-    const plain = stripAnsi(raw);
-    if (plain.length <= inner) {
-      const pad = ' '.repeat(inner - plain.length);
-      console.log(`${borderColor}│${C.reset} ${raw}${pad} ${borderColor}│${C.reset}`);
-    } else {
-      const clipped = `${plain.slice(0, Math.max(1, inner - 1))}…`;
-      const pad = ' '.repeat(Math.max(0, inner - clipped.length));
-      console.log(`${borderColor}│${C.reset} ${clipped}${pad} ${borderColor}│${C.reset}`);
-    }
+  let statusText;
+  if (status === 'LIVE') {
+    statusText = `${C.brightGreen}✔ LIVE${C.reset}`;
+  } else if (status === 'ERROR') {
+    statusText = `${C.brightRed}✖ ERROR${C.reset}`;
+  } else {
+    statusText = `${C.brightRed}✖ DIE${C.reset}`;
   }
-  console.log(`${borderColor}└${'─'.repeat(w - 2)}┘${C.reset}\n`);
+
+  console.log(`${ts} ${progress} ${worker} ${C.white}${email}${C.reset} -> ${statusText} ${C.dim}(${dur})${C.reset} - ${reason}`);
 }
 
 // ============================================================================
@@ -173,29 +173,98 @@ function loadEmailList() {
     throw new Error('File daftar email tidak ditemukan! Buat file "emails.txt" berisi email per baris.');
   }
 
-  const lines = fs
-    .readFileSync(chosenPath, 'utf-8')
-    .split(/\r?\n/)
+  const rawLines = fs.readFileSync(chosenPath, 'utf-8').split(/\r?\n/);
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop();
+  }
+
+  const emails = rawLines
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('#'));
 
-  if (lines.length === 0) {
+  if (emails.length === 0) {
     throw new Error(`File "${path.basename(chosenPath)}" kosong.`);
   }
 
-  return { filePath: chosenPath, emails: lines };
+  return { filePath: chosenPath, emails, rawLines };
 }
 
-function createSafeFileAppender(filePath) {
-  let chain = Promise.resolve();
+function loadNormalizedSetAndNormalizeTrailingNewline(targetPath) {
+  const set = new Set();
+  if (!fs.existsSync(targetPath)) {
+    fs.writeFileSync(targetPath, '', 'utf-8');
+    return set;
+  }
+
+  const raw = fs.readFileSync(targetPath, 'utf-8');
+  if (raw.length > 0 && !raw.endsWith('\n')) {
+    fs.appendFileSync(targetPath, '\n', 'utf-8');
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const clean = line.trim().toLowerCase();
+    if (clean) set.add(clean);
+  }
+  return set;
+}
+
+function createQueueFileManager(sourcePath, initialRawLines, livePath, diePath) {
+  const remainingLines = [...initialRawLines];
+  const liveSet = loadNormalizedSetAndNormalizeTrailingNewline(livePath);
+  const dieSet = loadNormalizedSetAndNormalizeTrailingNewline(diePath);
+  let writeChain = Promise.resolve();
+
+  function enqueue(task) {
+    const next = writeChain.then(task);
+    writeChain = next.catch(() => {});
+    return next;
+  }
+
+  async function rewriteSourceAtomically() {
+    const content = remainingLines.length > 0 ? `${remainingLines.join('\n')}\n` : '';
+    const tmpPath = `${sourcePath}.tmp`;
+    try {
+      await fs.promises.writeFile(tmpPath, content, 'utf-8');
+      await fs.promises.rename(tmpPath, sourcePath);
+    } catch {
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      await fs.promises.writeFile(sourcePath, content, 'utf-8');
+    }
+  }
+
   return {
-    append(line) {
-      const next = chain.then(() => fs.promises.appendFile(filePath, `${line}\n`, 'utf-8'));
-      chain = next.catch(() => {});
-      return next;
+    recordResult(email, outcome) {
+      if (outcome !== 'LIVE' && outcome !== 'DIE') {
+        return Promise.resolve();
+      }
+      return enqueue(async () => {
+        const norm = email.trim().toLowerCase();
+        if (outcome === 'LIVE') {
+          if (!liveSet.has(norm)) {
+            liveSet.add(norm);
+            await fs.promises.appendFile(livePath, `${email}\n`, 'utf-8');
+          }
+        } else {
+          if (!dieSet.has(norm)) {
+            dieSet.add(norm);
+            await fs.promises.appendFile(diePath, `${email}\n`, 'utf-8');
+          }
+        }
+
+        const rmIdx = remainingLines.findIndex((line) => line.trim().toLowerCase() === norm);
+        if (rmIdx !== -1) {
+          remainingLines.splice(rmIdx, 1);
+          await rewriteSourceAtomically();
+        }
+      });
     },
     flush() {
-      return chain;
+      return writeChain;
+    },
+    remainingCount() {
+      return remainingLines.filter((line) => {
+        const t = line.trim();
+        return t && !t.startsWith('#');
+      }).length;
     },
   };
 }
@@ -243,12 +312,11 @@ function createBrowserManager(executablePath) {
     }
   }
 
-  async function restartBrowser(reason) {
+  async function restartBrowser() {
     if (restartingPromise) return restartingPromise;
     restartingPromise = (async () => {
       await waitForAllLeasesReleased();
       if (browser) {
-        log.info(reason);
         await browser.close().catch(() => {});
         browser = null;
       }
@@ -273,13 +341,11 @@ function createBrowserManager(executablePath) {
           continue;
         }
         if (!browser || !browser.isConnected()) {
-          await restartBrowser('Meluncurkan ulang browser Chromium (koneksi terputus)...');
+          await restartBrowser();
           continue;
         }
         if (completedInCycle >= BROWSER_RESTART_EVERY) {
-          await restartBrowser(
-            `Restart berkala browser Chromium setelah ${completedInCycle} item (cegah memory leak)...`
-          );
+          await restartBrowser();
           continue;
         }
         activeLeases += 1;
@@ -452,44 +518,37 @@ async function checkEmailStatus(page, email) {
 // MAIN WORKER POOL RUNNER
 // ============================================================================
 async function main() {
-  const { filePath, emails } = loadEmailList();
+  const { filePath, emails, rawLines } = loadEmailList();
+  const sourceFileName = path.basename(filePath);
   const executablePath = resolveChromiumExecutable();
   const startedAt = Date.now();
 
   const livePath = path.resolve(process.cwd(), 'live.txt');
   const diePath = path.resolve(process.cwd(), 'die.txt');
-  await fs.promises.writeFile(livePath, '', 'utf-8');
-  await fs.promises.writeFile(diePath, '', 'utf-8');
-
-  const liveAppender = createSafeFileAppender(livePath);
-  const dieAppender = createSafeFileAppender(diePath);
+  const fileManager = createQueueFileManager(filePath, rawLines, livePath, diePath);
 
   const activeConcurrency = Math.min(CONCURRENCY, emails.length);
 
-  printBox(
-    [
-      `${C.bold}${C.brightCyan}GOOGLE EMAIL LIVE / DIE CHECKER (PARALLEL)${C.reset}`,
-      `${C.dim}Sumber      :${C.reset} ${C.white}${path.basename(filePath)}${C.reset} ${C.dim}(${emails.length} email)${C.reset}`,
-      `${C.dim}Concurrency :${C.reset} ${C.brightCyan}${activeConcurrency} worker${C.reset} ${C.dim}(restart browser/${BROWSER_RESTART_EVERY} item)${C.reset}`,
-      `${C.dim}Output      :${C.reset} ${C.brightGreen}live.txt${C.reset} ${C.dim}&${C.reset} ${C.brightYellow}die.txt${C.reset}`,
-    ],
-    C.brightCyan
+  console.log(
+    `${C.dim}[${nowTime()}]${C.reset} ${C.brightCyan}▶${C.reset} Mulai cek ${C.white}${emails.length}${C.reset} email (${sourceFileName}) | ${C.brightCyan}${activeConcurrency} worker${C.reset}`
   );
 
-  log.start(`Meluncurkan browser Chromium headless (CONCURRENCY=${activeConcurrency})...`);
   const browserManager = createBrowserManager(executablePath);
   await browserManager.init();
 
   let nextIndex = 0;
   let liveCount = 0;
   let dieCount = 0;
+  let errorCount = 0;
   let interrupted = false;
 
   const handleSignal = async (signal) => {
     if (interrupted) return;
     interrupted = true;
-    log.warn(`Dihentikan oleh sinyal ${signal}. Menunggu proses aktif & flush hasil...`);
-    await Promise.all([liveAppender.flush(), dieAppender.flush()]);
+    console.log(
+      `${C.dim}[${nowTime()}]${C.reset} ${C.brightYellow}⚠${C.reset} Dihentikan (${signal}) | LIVE: ${liveCount} | DIE: ${dieCount} | ERROR/RETRY: ${errorCount}`
+    );
+    await fileManager.flush();
     await browserManager.close();
     process.exit(signal === 'SIGINT' ? 130 : 143);
   };
@@ -503,14 +562,12 @@ async function main() {
       nextIndex += 1;
 
       const email = emails[idx];
-      const tag = `W${workerId} | ${email}`;
       const itemStart = Date.now();
 
       let context = null;
       let page = null;
       let leased = false;
 
-      log.start(`Inisialisasi context baru (${idx + 1}/${emails.length})`, tag);
       try {
         const browser = await browserManager.acquireLease();
         leased = true;
@@ -536,28 +593,41 @@ async function main() {
         page = await context.newPage();
         page.setDefaultTimeout(CHECK_TIMEOUT_MS);
 
-        log.step('Memproses pengecekan status email...', tag);
         const result = await checkEmailStatus(page, email);
-        const dur = formatDuration(Date.now() - itemStart);
+        const elapsedMs = Date.now() - itemStart;
 
         if (result.status === 'live') {
-          await liveAppender.append(email);
+          await fileManager.recordResult(email, 'LIVE');
           liveCount += 1;
-          log.ok(`LIVE (${dur}) — ${result.reason} -> live.txt`, tag);
+          logItemResult(idx, emails.length, workerId, email, 'LIVE', elapsedMs, result.reason);
         } else if (result.isTimeout) {
-          await dieAppender.append(email);
-          dieCount += 1;
-          log.fail(`Timeout (${dur}) — ${result.reason} -> die.txt`, tag);
+          errorCount += 1;
+          logItemResult(
+            idx,
+            emails.length,
+            workerId,
+            email,
+            'ERROR',
+            elapsedMs,
+            `${result.reason} (tetap di ${sourceFileName})`
+          );
         } else {
-          await dieAppender.append(email);
+          await fileManager.recordResult(email, 'DIE');
           dieCount += 1;
-          log.ok(`DIE (${dur}) — ${result.reason} -> die.txt`, tag);
+          logItemResult(idx, emails.length, workerId, email, 'DIE', elapsedMs, result.reason);
         }
       } catch (err) {
-        const dur = formatDuration(Date.now() - itemStart);
-        await dieAppender.append(email).catch(() => {});
-        dieCount += 1;
-        log.fail(`Error (${dur}) — ${err.message} -> die.txt`, tag);
+        const elapsedMs = Date.now() - itemStart;
+        errorCount += 1;
+        logItemResult(
+          idx,
+          emails.length,
+          workerId,
+          email,
+          'ERROR',
+          elapsedMs,
+          `${err.message} (tetap di ${sourceFileName})`
+        );
       } finally {
         if (page) {
           await page.close().catch(() => {});
@@ -565,7 +635,6 @@ async function main() {
         if (context) {
           await context.close().catch(() => {});
         }
-        log.cleanup('Menutup context', tag);
         if (leased) {
           browserManager.releaseLease();
         }
@@ -576,27 +645,21 @@ async function main() {
   try {
     const workers = Array.from({ length: activeConcurrency }, (_, i) => runWorker(i + 1));
     await Promise.all(workers);
-    await Promise.all([liveAppender.flush(), dieAppender.flush()]);
+    await fileManager.flush();
   } finally {
     process.off('SIGINT', handleSignal);
     process.off('SIGTERM', handleSignal);
     await browserManager.close();
   }
 
-  const totalChecked = liveCount + dieCount;
-  const liveRate = totalChecked > 0 ? Math.round((liveCount / totalChecked) * 100) : 0;
-  printBox(
-    [
-      `${C.bold}${C.brightCyan}RINGKASAN CEK EMAIL${C.reset}  ${C.dim}(${formatDuration(Date.now() - startedAt)})${C.reset}`,
-      `${C.dim}Diproses :${C.reset} ${C.white}${totalChecked}/${emails.length}${C.reset}`,
-      `${C.brightGreen}✓ LIVE   :${C.reset} ${liveCount} ${C.dim}(${liveRate}%) -> live.txt${C.reset}`,
-      `${C.brightRed}✖ DIE    :${C.reset} ${dieCount} ${C.dim}-> die.txt${C.reset}`,
-    ],
-    liveCount > 0 ? C.brightGreen : C.yellow
+  const totalChecked = liveCount + dieCount + errorCount;
+  const remaining = fileManager.remainingCount();
+  console.log(
+    `${C.dim}[${nowTime()}]${C.reset} ${C.brightGreen}✔${C.reset} Selesai: ${totalChecked}/${emails.length} diproses (${formatDuration(Date.now() - startedAt)}) | ${C.brightGreen}LIVE: ${liveCount}${C.reset} (live.txt) | ${C.brightRed}DIE: ${dieCount}${C.reset} (die.txt) | ${C.brightYellow}ERROR/TIMEOUT: ${errorCount}${C.reset} (sisa ${remaining} di ${sourceFileName})`
   );
 }
 
 main().catch((err) => {
-  log.fail(`Fatal error: ${err.message}`);
+  console.error(`${C.dim}[${nowTime()}]${C.reset} ${C.brightRed}✖ Fatal error: ${err.message}${C.reset}`);
   process.exit(1);
 });
