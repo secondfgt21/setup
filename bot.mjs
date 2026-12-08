@@ -24,6 +24,9 @@ if (process.platform === 'android') {
 }
 
 const { chromium } = await import('playwright-core');
+import { createLogger } from './logger.mjs';
+
+const log = createLogger('BOT');
 
 const SETTINGS_URL = 'https://payments.google.com/gp/w/u/0/home/settings';
 const HEADLESS = true;
@@ -207,31 +210,31 @@ const ui = {
   },
 
   step(tag, msg) {
-    const t = `${C.dim}[${nowTime()}]${C.reset}`;
-    const badge = `${C.bold}${C.brightCyan}[${tag}]${C.reset}`;
-    this._print(`${t} ${badge} ${C.white}${msg}${C.reset}`);
+    log.step(`[${tag}] ${msg}`);
     this.spin(msg);
   },
 
   ok(msg) {
-    this._print(`   ${C.brightGreen}✓${C.reset} ${C.green}${msg}${C.reset}`);
+    this.stopSpin();
+    log.ok(msg);
   },
 
   sub(msg) {
-    this._print(`   ${C.cyan}▸${C.reset} ${C.dim}${msg}${C.reset}`);
+    log.info(msg);
   },
 
   info(msg) {
-    this._print(`   ${C.brightBlue}ℹ${C.reset} ${C.cyan}${msg}${C.reset}`);
+    log.info(msg);
   },
 
   warn(msg) {
-    this._print(`   ${C.brightYellow}⚠${C.reset} ${C.yellow}${msg}${C.reset}`);
+    this.stopSpin();
+    log.warn(msg);
   },
 
   fail(msg) {
     this.stopSpin();
-    this._print(`   ${C.brightRed}✖ ${msg}${C.reset}`);
+    log.fail(msg);
   },
 
   async countdown(ms, label) {
@@ -1438,8 +1441,8 @@ async function processAccount(account, index, total, stats) {
       ui.sub('Mengarahkan ulang ke halaman settings target...');
       await page.goto(SETTINGS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
     }
-    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
-    await page.waitForTimeout(3000);
+    await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(400);
     ui.sub(`Halaman aktif: ${shortUrl(page.url())}`);
 
     // [LANGKAH 7] Tunggu konten settings/iframe termuat, cek apakah akun tidak punya profil pembayaran, lalu scroll & cari "Tutup profil pembayaran"
@@ -1473,7 +1476,7 @@ async function processAccount(account, index, total, stats) {
         scope.getByText(/profil pembayaran|payments profile|pengaturan|settings/i)
       );
       if (hasSettingsText) break;
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(300);
     }
 
     const closeProfileRegex = /tutup profil pembayaran|close payments? profile/i;
@@ -1482,7 +1485,7 @@ async function processAccount(account, index, total, stats) {
     if (!paymentsProfileCleared) {
       for (let scrollTry = 0; scrollTry < 10; scrollTry++) {
         await scrollAllFramesToBottom(page);
-        await page.waitForTimeout(1200);
+        await page.waitForTimeout(350);
 
         foundCloseLink = await findVisibleLocatorInAllFrames(page, (scope) =>
           scope.locator('a, button, [role="button"], [role="link"]').filter({ hasText: closeProfileRegex })
@@ -1708,7 +1711,7 @@ async function processAccount(account, index, total, stats) {
         }
       }
 
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(300);
     }
 
     if (!modalFound) {
@@ -1717,7 +1720,7 @@ async function processAccount(account, index, total, stats) {
 
     ui.sub('Modal terdeteksi, scroll ke paling bawah...');
     await scrollAllFramesToBottom(page);
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(250);
 
     // [LANGKAH 11] Pilih alasan "Saya tidak perlu profil ini (lagi)" / "I don't need this profile anymore"
     currentStep = 'Langkah 11: Pilih Alasan Penutupan';
@@ -1802,14 +1805,14 @@ async function processAccount(account, index, total, stats) {
             }
           }
         }
-        await page.waitForTimeout(900);
+        await page.waitForTimeout(250);
 
         reasonOption = await findReasonOption();
         if (reasonOption) break;
 
         // Fallback keyboard jika klik fokus membuka menu lewat ArrowDown / Space
         await trigger.locator.press('ArrowDown').catch(() => {});
-        await page.waitForTimeout(700);
+        await page.waitForTimeout(200);
         reasonOption = await findReasonOption();
         if (reasonOption) break;
       }
@@ -1818,7 +1821,7 @@ async function processAccount(account, index, total, stats) {
         for (let waitOpt = 0; waitOpt < 5; waitOpt++) {
           reasonOption = await findReasonOption();
           if (reasonOption) break;
-          await page.waitForTimeout(800);
+          await page.waitForTimeout(250);
         }
       }
     }

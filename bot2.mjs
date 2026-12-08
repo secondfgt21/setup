@@ -12,6 +12,9 @@ if (process.platform === 'android') {
 }
 
 const { chromium } = await import('playwright-core');
+import { createLogger } from './logger.mjs';
+
+const log = createLogger('BOT2');
 
 const TARGET_URL =
   'https://accounts.google.com/v3/signin/challenge/pwd?TL=AAxq8ntbx332yw4K3k6EYfzGgTlj2HOHKIz0ixov9d5QmPfp1O9GxPg8eawWdFqo&checkConnection=youtube%3A295&checkedDomains=youtube&cid=1&continue=https%3A%2F%2Fplay.google.com%2Fweb%2Fstore%2Fpaymentmethods%3Fpli%3D1&dsh=S1578366593%3A1795129437713684&flowEntry=AddSession&flowName=GlifWebSignIn&pstMsg=1&service=googleplay';
@@ -165,25 +168,21 @@ const ui = {
 
   result(index, total, status, email, reason, elapsedMs) {
     const padNum = String(index + 1).padStart(String(total).length, '0');
-    const t = `${C.dim}[${nowTime()}]${C.reset}`;
-    const idxTag = `${C.dim}[${padNum}/${total}]${C.reset}`;
-    const dur = `${C.dim}(${formatDuration(elapsedMs)})${C.reset}`;
+    const dur = formatDuration(elapsedMs);
     if (status === 'live') {
-      this._print(`${t} ${idxTag} ${C.bold}${C.brightGreen}✓ LIVE${C.reset} ${C.white}${email}${C.reset} ${dur}`);
-      this._print(`   ${C.green}▸ ${reason}${C.reset}`);
+      log.ok(`[${padNum}/${total}] LIVE (${dur}) — ${reason}`, email);
     } else {
-      this._print(`${t} ${idxTag} ${C.bold}${C.brightRed}✖ DIE ${C.reset} ${C.yellow}${email}${C.reset} ${dur}`);
-      this._print(`   ${C.dim}▸ ${reason}${C.reset}`);
+      log.fail(`[${padNum}/${total}] DIE (${dur}) — ${reason}`, email);
     }
   },
 
   warn(msg) {
-    this._print(`${C.brightYellow}⚠ ${msg}${C.reset}`);
+    log.warn(msg);
   },
 
   fail(msg) {
     this.stopSpin();
-    this._print(`${C.brightRed}✖ ${msg}${C.reset}`);
+    log.fail(msg);
   },
 
   summary(checked, total, liveCount, dieCount, totalMs) {
@@ -315,7 +314,7 @@ async function returnToIdentifierScreen(page, previousEmail, onPhase = () => {})
 
   if (clickedChip) {
     // Tunggu sebentar agar transisi/chooser muncul stabil
-    await page.waitForTimeout(450);
+    await page.waitForTimeout(100);
 
     // Jika muncul daftar akun ("Gunakan akun lain" / "Use another account"), klik opsi tersebut
     const anotherAcc = page
@@ -406,7 +405,7 @@ async function fillAndSubmitEmail(page, email, onPhase = () => {}) {
         await nextBtn.click({ force: true }).catch(() => fallbackInput.press('Enter'));
         return;
       }
-      await page.waitForTimeout(450);
+      await page.waitForTimeout(100);
     }
   }
 }
@@ -446,7 +445,7 @@ async function checkEmailStatus(page, email, previousEmail, isFirst, onPhase = (
   if (hadPreviousInvalidError) {
     await prevErrorLoc.waitFor({ state: 'hidden', timeout: 2000 }).catch(() => {});
   }
-  await page.waitForTimeout(450);
+  await page.waitForTimeout(100);
   onPhase('Menunggu respons Google...');
 
   for (let i = 0; i < 35; i++) {
@@ -480,7 +479,7 @@ async function checkEmailStatus(page, email, previousEmail, isFirst, onPhase = (
       }
     }
 
-    await page.waitForTimeout(450);
+    await page.waitForTimeout(100);
   }
 
   return { status: 'die', reason: `Timeout menunggu kolom password (${page.url().split('?')[0]})` };
@@ -520,6 +519,13 @@ async function main() {
   });
 
   const page = await context.newPage();
+  await page.route('**/*', (route) => {
+    const type = route.request().resourceType();
+    if (type === 'image' || type === 'media' || type === 'font') {
+      return route.abort();
+    }
+    return route.continue();
+  });
   page.setDefaultTimeout(25000);
 
   const liveList = [];

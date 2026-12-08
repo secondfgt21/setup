@@ -14,6 +14,9 @@ if (process.platform === 'android') {
 }
 
 const { chromium } = await import('playwright-core');
+import { createLogger } from './logger.mjs';
+
+const log = createLogger('BOT1');
 
 const PASSWORD_CHANGE_URL =
   'https://myaccount.google.com/signinoptions/password?gar=WzIxXQ&continue=https://myaccount.google.com/security?gar%3DWzIxXQ%26hl%3Did%26utm_source%3DOGB%26utm_medium%3Dact&rapt=AEjHL4OYqrWy2dI3rucTXe9HArW_l_VsfoWqVRNxKMTNALcpMg2qVmvVRmUkZC9IhK7WGzvHyDZ-FXUxcapmLMNw68YeMjjwc7lNfjRNKPCjQ2JLLc5DiMw';
@@ -203,31 +206,31 @@ const ui = {
   },
 
   step(tag, msg) {
-    const t = `${C.dim}[${nowTime()}]${C.reset}`;
-    const badge = `${C.bold}${C.brightCyan}[${tag}]${C.reset}`;
-    this._print(`${t} ${badge} ${C.white}${msg}${C.reset}`);
+    log.step(`[${tag}] ${msg}`);
     this.spin(msg);
   },
 
   ok(msg) {
-    this._print(`   ${C.brightGreen}✓${C.reset} ${C.green}${msg}${C.reset}`);
+    this.stopSpin();
+    log.ok(msg);
   },
 
   sub(msg) {
-    this._print(`   ${C.cyan}▸${C.reset} ${C.dim}${msg}${C.reset}`);
+    log.info(msg);
   },
 
   info(msg) {
-    this._print(`   ${C.brightBlue}ℹ${C.reset} ${C.cyan}${msg}${C.reset}`);
+    log.info(msg);
   },
 
   warn(msg) {
-    this._print(`   ${C.brightYellow}⚠${C.reset} ${C.yellow}${msg}${C.reset}`);
+    this.stopSpin();
+    log.warn(msg);
   },
 
   fail(msg) {
     this.stopSpin();
-    this._print(`   ${C.brightRed}✖ ${msg}${C.reset}`);
+    log.fail(msg);
   },
 
   async countdown(ms, label) {
@@ -995,15 +998,34 @@ async function rotateAuthenticator(page, getPassword, getOtp, googleClockOffsetF
   await otpInput.fill(otpCode);
   await page.waitForTimeout(500);
 
-  const verifyBtn = await findVisibleLocatorInAllFrames(page, (scope) =>
-    scope.locator('button, [role="button"]').filter({ hasText: /verifikasi|verify|selesai|done/i })
-  );
-  if (verifyBtn) {
-    await verifyBtn.locator.click();
-  } else {
-    await otpInput.press('Enter');
+  let authNetworkError = null;
+  const onAuthResponse = (res) => {
+    if (res.request().method() === 'POST' && res.url().includes('google.com') && res.status() >= 400) {
+      authNetworkError = `HTTP ${res.status()} pada ${res.url().split('?')[0]}`;
+    }
+  };
+  page.on('response', onAuthResponse);
+
+  try {
+    if (verifyBtn) {
+      await verifyBtn.locator.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+      await verifyBtn.locator.click();
+    } else {
+      await otpInput.press('Enter');
+    }
+
+    await Promise.race([
+      otpInput.waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {}),
+      page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {}),
+    ]);
+    await page.waitForTimeout(800);
+  } finally {
+    page.off('response', onAuthResponse);
   }
-  await page.waitForTimeout(4000);
+
+  if (authNetworkError) {
+    throw new Error(`Request verifikasi Authenticator gagal di server (${authNetworkError})`);
+  }
 
   const authErrorRegex = /kode salah|wrong code|tidak valid|invalid code|coba lagi|try again|terjadi kesalahan|an error occurred/i;
   const hasAuthError = await findVisibleLocatorInAllFrames(page, (scope) =>
@@ -1014,7 +1036,12 @@ async function rotateAuthenticator(page, getPassword, getOtp, googleClockOffsetF
     throw new Error(`Google menolak verifikasi Authenticator baru: "${errText.trim()}"`);
   }
 
-  ui.ok('Google Authenticator berhasil diubah dan diverifikasi!');
+  const stillInOtpModal = await otpInput.isVisible().catch(() => false);
+  if (stillInOtpModal) {
+    throw new Error('Modal verifikasi Authenticator masih terbuka setelah submit — perubahan belum tersimpan di server.');
+  }
+
+  ui.ok('Google Authenticator berhasil diubah dan terverifikasi!');
   saveBerhasilResult(email, NEW_PASSWORD, newSecret);
 }
 
@@ -1297,16 +1324,37 @@ async function processAccount(account, index, total, stats) {
     if (DRY_RUN) {
       ui.warn('[DRY_RUN] Berhenti sebelum klik Ubah Sandi.');
     } else {
-      await submitBtn.locator.scrollIntoViewIfNeeded().catch(() => {});
+      let pwdNetworkError = null;
+      const onPwdResponse = (res) => {
+        if (res.request().method() === 'POST' && res.url().includes('google.com') && res.status() >= 400) {
+          pwdNetworkError = `HTTP ${res.status()} pada ${res.url().split('?')[0]}`;
+        }
+      };
+      page.on('response', onPwdResponse);
+
       try {
-        await submitBtn.locator.click({ timeout: 5000 });
-      } catch {
-        await submitBtn.locator.click({ force: true, timeout: 5000 }).catch(async () => {
-          await submitBtn.locator.evaluate((el) => el.click());
-        });
+        await submitBtn.locator.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+        await submitBtn.locator.scrollIntoViewIfNeeded().catch(() => {});
+        try {
+          await submitBtn.locator.click({ timeout: 5000 });
+        } catch {
+          await submitBtn.locator.click({ force: true, timeout: 5000 }).catch(async () => {
+            await submitBtn.locator.evaluate((el) => el.click());
+          });
+        }
+
+        await Promise.race([
+          page.waitForURL((url) => !url.toString().includes('/signinoptions/password'), { timeout: 10000 }).catch(() => {}),
+          page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {}),
+        ]);
+        await page.waitForTimeout(1000);
+      } finally {
+        page.off('response', onPwdResponse);
       }
-      await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
-      await page.waitForTimeout(3000);
+
+      if (pwdNetworkError) {
+        throw new Error(`Request ubah sandi gagal di server (${pwdNetworkError})`);
+      }
 
       const alreadyUsedRegex = /anda sudah menggunakan sandi ini baru-baru ini|you['’]ve already used this password recently|pilih yang lain|choose another/i;
       const hasAlreadyUsed = await findVisibleLocatorInAllFrames(page, (scope) =>
@@ -1324,7 +1372,14 @@ async function processAccount(account, index, total, stats) {
           const errText = await hasPwdError.locator.innerText().catch(() => 'Gagal mengubah sandi');
           throw new Error(`Google menolak perubahan sandi: "${errText.trim()}"`);
         }
-        ui.ok('Password berhasil diubah menjadi impura123456!');
+
+        const stillOnPwdPage = page.url().includes('/signinoptions/password');
+        const pwdInputStillVisible = await newPwdInput.isVisible().catch(() => false);
+        if (stillOnPwdPage && pwdInputStillVisible) {
+          throw new Error('Perubahan sandi tidak tersimpan di server (form ganti sandi masih terbuka tanpa konfirmasi).');
+        }
+
+        ui.ok('Password berhasil diubah dan terverifikasi menjadi impura123456!');
       }
     }
 
