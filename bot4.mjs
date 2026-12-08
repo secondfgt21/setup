@@ -293,6 +293,47 @@ function isPackageInstalled(driver, pkg) {
   }
 }
 
+function saveMultiClonerPkgCache(pkg) {
+  try {
+    fs.writeFileSync(MULTI_CLONER_PKG_CACHE, pkg, 'utf8');
+  } catch {
+    // Ignore cache write errors
+  }
+}
+
+function listThirdPartyPackages(driver) {
+  try {
+    const list = driver.shell('pm list packages -3');
+    return list
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^package:/, '').trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function findPackageByApkLabel(driver, candidates, labelText = 'Multi Cloner') {
+  if (!candidates || candidates.length === 0) return null;
+  try {
+    // Cek string "Multi Cloner" di resources.arsc / base.apk lewat shell Android (cepat & tanpa keluar Termux)
+    const quoted = candidates.map((p) => `'${p.replace(/'/g, '')}'`).join(' ');
+    const cmd =
+      `for p in ${quoted}; do ` +
+      `apk=$(pm path "$p" 2>/dev/null | head -n 1 | sed 's/^package://'); ` +
+      `[ -n "$apk" ] && grep -aFiq "${labelText}" "$apk" 2>/dev/null && echo "$p" && break; ` +
+      `done`;
+    const hit = driver.shell(`sh -c ${JSON.stringify(cmd)}`, 15000).trim();
+    const first = hit.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+    if (first && isPackageInstalled(driver, first)) {
+      return first;
+    }
+  } catch {
+    // Ignore if grep -a is unsupported on device
+  }
+  return null;
+}
+
 async function resolveMultiClonerPackage(driver) {
   // 1. Cek env override jika diset user
   if (MULTI_CLONER_PKG_ENV && isPackageInstalled(driver, MULTI_CLONER_PKG_ENV)) {
@@ -312,67 +353,124 @@ async function resolveMultiClonerPackage(driver) {
   }
 
   // 3. Cari di daftar aplikasi pihak ketiga terinstal
-  try {
-    const list = driver.shell('pm list packages -3');
-    const pkgs = list
-      .split(/\r?\n/)
-      .map((l) => l.replace(/^package:/, '').trim())
-      .filter(Boolean);
+  const thirdPartyPkgs = listThirdPartyPackages(driver);
+  const exactMatch = thirdPartyPkgs.find((p) => /multi.?cloner|multicloner/i.test(p));
+  if (exactMatch) {
+    saveMultiClonerPkgCache(exactMatch);
+    return exactMatch;
+  }
 
-    const exactMatch = pkgs.find((p) => /multi.?cloner|multicloner/i.test(p));
-    if (exactMatch) {
-      try {
-        fs.writeFileSync(MULTI_CLONER_PKG_CACHE, exactMatch, 'utf8');
-      } catch {}
-      return exactMatch;
-    }
+  const clonerMatch = thirdPartyPkgs.find(
+    (p) => /cloner/i.test(p) && !/clone\.hub|multibox|multispace/i.test(p)
+  );
+  if (clonerMatch) {
+    saveMultiClonerPkgCache(clonerMatch);
+    return clonerMatch;
+  }
 
-    const clonerMatch = pkgs.find(
-      (p) => /cloner/i.test(p) && !/clone\.hub|multibox|multispace/i.test(p)
-    );
-    if (clonerMatch) {
-      try {
-        fs.writeFileSync(MULTI_CLONER_PKG_CACHE, clonerMatch, 'utf8');
-      } catch {}
-      return clonerMatch;
-    }
-  } catch {
-    // Ignore
+  // 3B. Cari kandidat aplikasi kloning/ruang ganda lalu cek string "Multi Cloner" di APK-nya
+  const likelyCandidates = thirdPartyPkgs.filter(
+    (p) =>
+      !/clone\.hub|multibox|multispace|termux|whatsapp|chrome|microsoft|bybit|grab|gojek|anydesk|trustwallet|torproject|kiwibrowser|vphoneos|ldcloud|redfinger/i.test(
+        p
+      ) && /clon|multi|dual|space|parallel|virtual|twin|box|app/i.test(p)
+  );
+  const apkMatchedPkg = findPackageByApkLabel(driver, likelyCandidates, 'Multi Cloner');
+  if (apkMatchedPkg) {
+    saveMultiClonerPkgCache(apkMatchedPkg);
+    return apkMatchedPkg;
   }
 
   // 4. Cek apakah jendela Multi Cloner sedang terbuka sekarang
   const curNodes = await dumpUiNodes(driver);
-  const openNode = curNodes.find((n) => /multi cloner|cari aplikasi\/ruang/i.test(n.label));
-  if (openNode?.pkg && !/launcher|home/i.test(openNode.pkg)) {
-    try {
-      fs.writeFileSync(MULTI_CLONER_PKG_CACHE, openNode.pkg, 'utf8');
-    } catch {}
+  const openNode = curNodes.find((n) => /multi\s*cloner|cari aplikasi\/ruang/i.test(n.label));
+  if (openNode?.pkg && !/launcher|home|termux/i.test(openNode.pkg)) {
+    saveMultiClonerPkgCache(openNode.pkg);
     return openNode.pkg;
   }
 
-  // 5. Fallback: kembali ke Home screen, ketuk ikon "Multi Cloner", lalu baca package aktifnya
+  // 5. Fallback: kembali ke layar beranda, cari ikon "Multi Cloner" (cek beberapa halaman launcher)
   try {
     ui.sub('Mendeteksi package Multi Cloner dari layar beranda...');
     driver.shell('input keyevent 3');
     await sleep(900);
-    const homeNodes = await dumpUiNodes(driver);
-    const iconNode = homeNodes.find((n) => /^multi cloner$/i.test(n.label.trim()));
-    if (iconNode) {
-      tapCoords(driver, iconNode.cx, Math.max(80, iconNode.cy - 60));
-      await sleep(1800);
-      const appNodes = await dumpUiNodes(driver);
-      const detectedPkg =
-        appNodes.find((n) => /multi cloner|cari aplikasi\/ruang|tambah aplikasi/i.test(n.label))?.pkg ||
-        appNodes.find((n) => n.pkg && !/systemui|launcher|home|termux/i.test(n.pkg))?.pkg;
-      if (detectedPkg) {
-        try {
-          fs.writeFileSync(MULTI_CLONER_PKG_CACHE, detectedPkg, 'utf8');
-        } catch {}
-        return detectedPkg;
+
+    const sw = getScreenSize(driver);
+    for (let pageTry = 0; pageTry < 5; pageTry++) {
+      const homeNodes = await dumpUiNodes(driver);
+      const iconNode = homeNodes.find(
+        (n) =>
+          /^multi\s*cloner$/i.test(n.text.trim()) ||
+          /^multi\s*cloner$/i.test(n.desc.trim()) ||
+          /multi\s*cloner/i.test(n.label)
+      );
+      if (iconNode) {
+        const tapY = iconNode.h >= 120 ? iconNode.cy : Math.max(80, iconNode.cy - 60);
+        tapCoords(driver, iconNode.cx, tapY);
+        await sleep(2000);
+        const appNodes = await dumpUiNodes(driver);
+        const detectedPkg =
+          appNodes.find((n) => /multi\s*cloner|cari aplikasi\/ruang|tambah aplikasi/i.test(n.label))?.pkg ||
+          appNodes.find((n) => n.pkg && !/systemui|launcher|home|termux|android/i.test(n.pkg))?.pkg;
+        if (detectedPkg && isPackageInstalled(driver, detectedPkg)) {
+          saveMultiClonerPkgCache(detectedPkg);
+          return detectedPkg;
+        }
+        break;
       }
+
+      if (pageTry < 2) {
+        swipeCoords(driver, sw.width * 0.85, sw.height * 0.5, sw.width * 0.15, sw.height * 0.5, 220);
+      } else {
+        swipeCoords(driver, sw.width * 0.15, sw.height * 0.5, sw.width * 0.85, sw.height * 0.5, 220);
+      }
+      await sleep(700);
     }
   } catch {
     // Ignore
+  }
+
+  // 6. Fallback interaktif: kembalikan ke Termux & tampilkan daftar package pihak ketiga untuk dipilih 1x
+  try {
+    driver.shell('am start --activity-reorder-to-front -n com.termux/.app.TermuxActivity >/dev/null 2>&1 || true');
+    await sleep(400);
+  } catch {
+    // Ignore
+  }
+
+  const orderedPkgs = [
+    ...likelyCandidates,
+    ...thirdPartyPkgs.filter((p) => !likelyCandidates.includes(p)),
+  ];
+
+  if (orderedPkgs.length > 0) {
+    ui.warn('Package Multi Cloner tidak terdeteksi otomatis. Pilih dari daftar aplikasi terinstal:');
+    const shown = orderedPkgs.slice(0, 35);
+    shown.forEach((p, idx) => {
+      console.log(`     ${C.brightCyan}${idx + 1}.${C.reset} ${C.white}${p}${C.reset}`);
+    });
+    while (true) {
+      const pick = await promptInput(
+        `\n${C.brightCyan}👉 Pilih nomor (1-${shown.length}) atau ketik nama package Multi Cloner: ${C.reset}`
+      );
+      if (!pick) continue;
+      let chosen = pick.trim();
+      if (/^\d+$/.test(chosen)) {
+        const idx = Number(chosen) - 1;
+        if (idx >= 0 && idx < shown.length) {
+          chosen = shown[idx];
+        } else {
+          ui.warn(`Nomor harus antara 1 sampai ${shown.length}.`);
+          continue;
+        }
+      }
+      if (isPackageInstalled(driver, chosen)) {
+        saveMultiClonerPkgCache(chosen);
+        ui.ok(`Package disimpan ke .multi-cloner-pkg: ${chosen}`);
+        return chosen;
+      }
+      ui.warn(`Package "${chosen}" tidak ditemukan di perangkat.`);
+    }
   }
 
   throw new Error(
