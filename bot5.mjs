@@ -75,6 +75,18 @@ function formatDuration(ms) {
   return `${m}m ${s}s`;
 }
 
+function shortUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '-';
+  try {
+    const u = new URL(s);
+    const clean = `${u.host}${u.pathname === '/' ? '' : u.pathname}`;
+    return clean.length > 44 ? `${clean.slice(0, 41)}...` : clean;
+  } catch {
+    return s.length > 44 ? `${s.slice(0, 41)}...` : s;
+  }
+}
+
 const ui = {
   spin() {},
   stopSpin() {},
