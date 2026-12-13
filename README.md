@@ -1,66 +1,139 @@
-# gpay-closer — Automation Suite (Termux & Desktop Playwright Core)
+# gpay-closer
 
-Kumpulan skrip otomasi berbasis Node.js (`playwright-core` & ADB/Shizuku) yang dapat dijalankan langsung melalui satu pintu (**`main.mjs`**) maupun masing-masing file bot secara terpisah.
-
----
-
-## Gate Utama (`main.mjs`)
-
-Jalankan `main.mjs` untuk membuka menu pemilihan bot interaktif:
-
-```bash
-node main.mjs
-```
-
-Atau jalankan bot tertentu langsung lewat argumen CLI:
-
-```bash
-node main.mjs 1                 # Jalankan bot.mjs
-node main.mjs bot1              # Jalankan bot1.mjs
-node main.mjs bot3 5            # Jalankan bot3.mjs dengan 5 sesi paralel
-node main.mjs bot5 emails.txt   # Jalankan bot5.mjs membaca daftar email
-node main.mjs 8                 # Jalankan bot6.mjs --import-cookies
-```
+Suite otomasi berbasis **Node.js** dan **Playwright Core** (`playwright-core`) untuk mengelola akun Google secara otomatis di **Termux (Android)** maupun **Linux/Desktop**, dilengkapi **Web Runner UI** (`server.mjs`) untuk kontrol dan pemantauan dari browser.
 
 ---
 
-## Daftar & Fungsi Bot (`bot` – `bot6`)
+## Struktur Proyek
 
-| No | Skrip | Fungsi Utama | Input | Output / Efek |
-| :-: | :--- | :--- | :--- | :--- |
-| 1 | **`bot.mjs`** | **Close Payment Profile & Family**<br>Menutup profil pembayaran Google Payments (`payments.google.com`) secara otomatis (termasuk konverter Base32 → TOTP 6 digit & bypass pop-up), lalu mengecek & menghapus anggota Google Family. | `accounts.json` *(array objek URL `akun.impura.id` atau kredensial)* | Profil pembayaran tertutup & anggota Google Family dibersihkan; screenshot error disimpan saat gagal. |
-| 2 | **`bot1.mjs`** | **Auto Ganti Password & Authenticator**<br>Login ke akun Google, mengganti password menjadi password baru (`NEW_PASSWORD` di `bot1.mjs`), lalu merotasi/memasang Google Authenticator (2FA) baru melalui input QR/secret interaktif. | `accounts.json` + input kode/secret Authenticator di terminal | Password & 2FA baru tersimpan ke `berhasil.txt`. |
-| 3 | **`bot2.mjs`** | **Check Captcha & Status Email Google (Live / Die)**<br>Menguji daftar email Google satu per satu untuk melihat apakah akun lolos sampai kolom password (`LIVE`) atau terblokir reCAPTCHA / tidak ditemukan (`DIE`). | `emails.txt` *(atau `email.txt` / `email`)* | Hasil dipisah otomatis ke `live.txt` & `die.txt`. |
-| 4 | **`bot3.mjs`** | **Muse.ai Bulk Auto-Register & Waitlist (Playwright)**<br>Membuka banyak sesi Playwright paralel untuk daftar `https://muse.ai/`: input email → input OTP → isi nama & tanggal lahir acak Indonesia (jika kolom nama tidak ada, otomatis isi tanggal lahir saja) → konfirmasi → gabung daftar tunggu. | Input jumlah bot / email & OTP di terminal (bisa langsung via argumen) | Akun terdaftar tersimpan ke `muse-berhasil.txt`. |
-| 5 | **`bot4.mjs`** | **Muse Multi Cloner Bulk Bot (ADB / Shizuku)**<br>Otomasi cepat pendaftaran akun aplikasi Android Muse menggunakan **Multi Cloner** lewat ADB/Shizuku dalam 3 fase (buka Multi Cloner → tap ikon cari kaca pembesar → ketik nomor ruang → klik Muse → isi email → input OTP massal → isi profil/tanggal lahir & daftar tunggu). | Input daftar email, nomor awal Muse (mis. `21`), & OTP di terminal | Akun terdaftar tersimpan ke `muse-berhasil.txt`. |
-| 6 | **`bot5.mjs`** | **Muse.ai Bulk Login & Cookie Exporter**<br>Login single atau bulk paralel ke `https://muse.ai/` via Email + OTP, memverifikasi cookie sesi (`hatch_sess` / `__Host-hatch_one_tap`), dan mengekspor `storageState` Playwright. | Email dipisah koma atau file (`emails.txt`) + OTP di terminal | Single: `session_<email>.json`<br>Batch: 1 file `sessions_batch_*.txt` (dipisah `==============`) + salin otomatis ke folder Download HP. |
-| 7 | **`bot6.mjs`** | **Google Lens Comic OCR (Desktop Headless)**<br>Mengunggah gambar komik secara berurutan (*natural sort*) ke Google Lens mode Desktop (`1280x800`), mengklik tombol pilih teks / menyalin via clipboard & ekstraksi DOM tanpa suara menu Google, serta mendukung resume otomatis. | Folder `./input-komik` (`.jpg`, `.jpeg`, `.png`, `.webp`) & opsional `./cookies.json` | Teks per halaman `./output-komik/halaman-XX.txt`, gabungan `./output-komik/semua-teks.txt`, dan checkpoint `./output-komik/progress.json`. |
+| File | Deskripsi |
+| --- | --- |
+| `bot.mjs` | **Google Payments Auto-Closer & Family Cleaner** — Menutup profil Google Payments dan membersihkan anggota Google Family secara otomatis dari `accounts.json`. |
+| `bot1.mjs` | **Google Password & Authenticator Rotator** — Mengganti kata sandi Google, merotasi 2FA Google Authenticator, dan menyimpan hasil ke `berhasil.txt`. |
+| `bot2.mjs` | **Parallel Google Email Live/Die Checker** — Mengecek status email dari `emails.txt` secara paralel dengan context terisolasi dan manajemen antrean file otomatis. |
+| `server.mjs` | **Web Runner Dashboard** (`PORT=3000`) — Antarmuka web untuk mengedit `accounts.json` / `emails.txt`, menjalankan/menghentikan `bot.mjs`, `bot1.mjs`, `bot2.mjs`, serta memantau log & hasil `live.txt` / `die.txt`. |
+| `logger.mjs` | Modul logger terstruktur untuk `bot.mjs` dan `bot1.mjs`. |
+| `accounts.json` | Daftar akun input untuk `bot.mjs` dan `bot1.mjs` (mendukung JSON array/objek maupun baris `email---password---2fa` / URL). |
+| `emails.txt` | Daftar email (1 baris per email) untuk dicek oleh `bot2.mjs`. |
+| `live.txt` / `die.txt` | File output hasil pengecekan `bot2.mjs` (bebas duplikat). |
+| `.env.example` | Template variabel lingkungan (`CHROMIUM_PATH`, `PORT`, `CHECK_CONCURRENCY`). |
 
 ---
 
-## Modul Pendukung & Utilitas
+## Fitur Utama Setiap Bot
 
-- **`vpn.mjs`** — Adapter jaringan Proton VPN / WireGuard untuk Playwright (`wireproxy`, `proxy`, atau koneksi `system` dengan proteksi anti-WebRTC leak). Konfigurasi dibaca dari `vpn.config.json`, `.env`, dan `proton-wg.conf`. Cek koneksi via `node vpn.mjs` atau opsi `9` di `main.mjs`.
-- **`device-profile.mjs`** — Membaca properti perangkat Android (`getprop`) / versi Chromium untuk menyinkronkan User-Agent, Client Hints (`Sec-CH-UA`), viewport, serta stealth anti-deteksi (`--disable-blink-features=AutomationControlled`). Mendukung mode `mobile` dan override `desktop` (dipakai oleh `bot6.mjs`).
-- **`server.mjs`** — Web runner ringan di port `3000` (`npm run dev` / `npm start`) untuk mengedit `accounts.json` & `emails.txt`, menjalankan `bot.mjs`/`bot1.mjs`/`bot2.mjs`, dan memantau log + `live.txt`/`die.txt` dari browser.
+### 1. `bot.mjs` — Payments Profile & Family Closer
+- Membaca daftar akun dari `accounts.json` (mendukung URL sumber kredensial seperti `https://akun.impura.id/...` maupun format langsung `email---password---2fa`).
+- Login otomatis ke Google dengan konverter **Base32 Secret -> 6-digit TOTP**.
+- Menutup profil Google Payments (`payments.google.com`) dan membersihkan anggota Google Family.
+- Kompatibel dengan Termux Android (melakukan patch `process.platform` ke `linux` sebelum memuat `playwright-core`).
+
+### 2. `bot1.mjs` — Password & Authenticator Rotator
+- Menggunakan daftar akun dari `accounts.json`.
+- Mengubah sandi akun Google ke sandi baru yang dikonfigurasi (`NEW_PASSWORD` di `bot1.mjs`) serta merotasi secret Google Authenticator (2FA).
+- Menyimpan kredensial baru yang berhasil ke `berhasil.txt` dengan format `email---passwordBaru---secretBaru`.
+
+### 3. `bot2.mjs` — Parallel Email Live/Die Checker
+- **Stateless Ephemeral Context:** Setiap email dijalankan di `BrowserContext` terisolasi (`browser.newContext()`) dalam mode `headless: true` dan selalu ditutup (`page.close()` & `context.close()`) di blok `finally` agar tidak membawa sisa cookie/cache/storage.
+- **Parallel Worker Pool & Periodic Restart:** Menjalankan pengecekan paralel sesuai `CHECK_CONCURRENCY` (default `3`), serta me-restart instance Chromium secara berkala setiap 18 item untuk mencegah memory leak.
+- **Optimasi Kecepatan:** Memblokir aset berat (`image`, `stylesheet`, `font`, `media`) via `context.route`, navigasi `{ waitUntil: 'domcontentloaded' }`, dan `Promise.race` antara `page.waitForResponse()` dan `locator.waitFor()`.
+- **Manajemen Antrean File Aman Paralel:**
+  - `LIVE` → ditambahkan ke `live.txt` (tanpa duplikat) dan dihapus dari `emails.txt`.
+  - `DIE` (tidak ditemukan / dinonaktifkan / terkena Captcha) → ditambahkan ke `die.txt` (tanpa duplikat) dan dihapus dari `emails.txt`.
+  - `TIMEOUT` / `ERROR` → **tidak** ditulis ke `live.txt`/`die.txt` dan tetap dipertahankan di `emails.txt` untuk dicek ulang pada sesi berikutnya.
+- **Log 1 Baris per Item:**
+  ```text
+  [21:26:21] [55/258] [W2] contoh@gmail.com -> ✔ LIVE (8.1s) - Kolom password tersedia
+  [21:26:20] [56/258] [W1] contoh2@gmail.com -> ✖ DIE (7.3s) - Terkena verifikasi Captcha (Saya bukan robot)
+  ```
 
 ---
 
 ## Persiapan & Instalasi
 
-1. **Install dependensi:**
-   ```bash
-   npm install
-   ```
-2. **Termux Android:** Pastikan `chromium` sudah terpasang (`pkg install chromium` atau atur `CHROMIUM_PATH` di `.env`). Semua skrip Playwright sudah menyertakan patch `process.platform` (`android` → `linux`) agar `playwright-core` berjalan native di Termux.
-3. **Google Lens OCR (`bot6.mjs`) dengan cookie akun (opsional, tanpa GUI):**
-   Letakkan ekspor cookie JSON di `./cookies.json`, lalu impor ke profil persisten:
-   ```bash
-   node bot6.mjs --import-cookies
-   node bot6.mjs
-   ```
-4. **Cek sintaks seluruh skrip:**
-   ```bash
-   npm run build
-   npm run lint
-   ```
+### 1. Install Dependencies
+```bash
+npm install
+```
+
+### 2. Pastikan Chromium Tersedia
+- **Termux (Android):**
+  ```bash
+  pkg install x11-repo tur-repo
+  pkg install chromium
+  ```
+- **Linux / Desktop:** Install `chromium` / `google-chrome`, atau tentukan path-nya di `.env`.
+
+### 3. Konfigurasi `.env`
+Salin `.env.example` menjadi `.env` lalu sesuaikan bila perlu:
+```env
+# Optional path to a Chromium/Chrome executable for Playwright Core
+CHROMIUM_PATH=
+# Port for the web runner server (AI Studio requires 3000)
+PORT=3000
+# Number of parallel worker contexts for bot2.mjs email checker
+CHECK_CONCURRENCY=3
+```
+
+---
+
+## Menyiapkan File Input
+
+### `accounts.json` (untuk `bot.mjs` & `bot1.mjs`)
+Format JSON array URL sumber kredensial:
+```json
+[
+  { "url": "https://akun.impura.id/contoh1" },
+  { "url": "https://akun.impura.id/contoh2" }
+]
+```
+Atau langsung memakai objek kredensial / teks baris `email---password---totpSecret`.
+
+### `emails.txt` (untuk `bot2.mjs`)
+Isi satu alamat email per baris (baris diawali `#` diabaikan):
+```text
+contoh1@gmail.com
+contoh2@gmail.com
+contoh3@gmail.com
+```
+
+---
+
+## Cara Menjalankan
+
+### Via Terminal (CLI)
+```bash
+# Menjalankan bot.mjs (Close Payment Profile & Family)
+npm run bot
+
+# Menjalankan bot1.mjs (Auto Ganti Password & Authenticator)
+npm run bot1
+
+# Menjalankan bot2.mjs (Parallel Email Live/Die Checker)
+npm run bot2
+```
+
+Atau jalankan langsung dengan Node.js dan override env:
+```bash
+CHECK_CONCURRENCY=5 node bot2.mjs
+CHROMIUM_PATH=/usr/bin/chromium node bot.mjs
+```
+
+### Via Web Runner Dashboard (`server.mjs`)
+```bash
+npm run dev
+# atau
+npm start
+```
+Buka `http://localhost:3000` di browser untuk:
+- Mengedit dan menyimpan `accounts.json` serta `emails.txt`.
+- Menjalankan atau menghentikan `bot.mjs`, `bot1.mjs`, dan `bot2.mjs`.
+- Memantau log konsol, status deteksi Chromium, serta hasil `live.txt` dan `die.txt`.
+
+---
+
+## Pemeriksaan Sintaks (Lint / Build)
+```bash
+npm run lint
+npm run build
+```
