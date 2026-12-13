@@ -657,6 +657,10 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
   const isMuseDomain = (url) => /^https?:\/\/([^/]+\.)?muse\.ai(\/|$)/i.test(url || '');
   const isMuseAccessUrl = (url) =>
     /^https?:\/\/([^/]+\.)?muse\.ai\/access(\/|$|\?)/i.test(url || '');
+  const isAccessVerificationUrl = (url) =>
+    /^https?:\/\/([^/]+\.)?muse\.ai\/access\/verification(\/|$|\?)/i.test(url || '');
+  const isAccessDisclosureUrl = (url) =>
+    /^https?:\/\/([^/]+\.)?muse\.ai\/access\/disclosure(\/|$|\?)/i.test(url || '');
   const isAuthOrConsentUrl = (url) =>
     /\/(access|auth|login|consent|checkpoint)(\/|$|\?)/i.test(url || '');
   const isMuseMainAppUrl = (url) =>
@@ -752,19 +756,33 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
 
     const currentUrl = page.url();
     const onAccessUrl = isMuseAccessUrl(currentUrl);
+    const onVerificationUrl = isAccessVerificationUrl(currentUrl);
+    const onDisclosureUrl = isAccessDisclosureUrl(currentUrl);
     const onAuthPath = isAuthOrConsentUrl(currentUrl);
     const onMuse = isMuseDomain(currentUrl);
+
+    if (onVerificationUrl) {
+      await page.waitForTimeout(1500).catch(() => {});
+      if (isAccessVerificationUrl(page.url())) {
+        throw new Error(
+          'Akses gagal: diarahkan ke muse.ai/access/verification (verifikasi ditolak / masuk daftar verifikasi).'
+        );
+      }
+      continue;
+    }
 
     const hasMetaScreen = Boolean(
       await findVisibleLocatorInAllFrames(page, (scope) =>
         scope.getByText(metaAccountScreenRegex)
       )
     );
-    const hasDisclaimerScreen = Boolean(
-      await findVisibleLocatorInAllFrames(page, (scope) =>
-        scope.getByText(disclaimerScreenRegex)
-      )
-    );
+    const hasDisclaimerScreen =
+      onDisclosureUrl ||
+      Boolean(
+        await findVisibleLocatorInAllFrames(page, (scope) =>
+          scope.getByText(disclaimerScreenRegex)
+        )
+      );
     const waitlistLoc = await findVisibleLocatorInAllFrames(page, (scope) =>
       scope.getByText(waitlistScreenRegex)
     );
@@ -809,7 +827,7 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
         ui.botSub(
           index,
           email,
-          `Masih di ${shortUrl(currentUrl)} ("Mulai menggunakan Muse"), klik Lanjut...`
+          `Lolos ke ${shortUrl(currentUrl)} ("Mulai menggunakan Muse"), klik Lanjut...`
         );
         loggedDisclaimerScreen = true;
       }
