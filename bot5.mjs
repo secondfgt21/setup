@@ -313,28 +313,62 @@ async function smartClick(locator) {
 }
 
 async function typeHuman(locator, text, delayMs = 35) {
-  await locator.scrollIntoViewIfNeeded().catch(() => {});
-  await locator.click().catch(() => {});
-  await locator.fill('').catch(() => {});
-  try {
-    await locator.pressSequentially(String(text), { delay: delayMs });
-  } catch {
-    await locator.fill(String(text));
+  const expected = String(text ?? '');
+  const page = locator.page();
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await locator.scrollIntoViewIfNeeded().catch(() => {});
+    await locator.click({ force: true }).catch(() => {});
+    await page.waitForTimeout(150).catch(() => {});
+
+    // 1. Gunakan fill() terlebih dahulu agar React/Bloks menangkap event input dengan stabil
+    await locator.fill(expected).catch(() => {});
+    let current = await locator.inputValue().catch(() => '');
+    if (current === expected) return true;
+
+    // 2. Fallback ketik karakter satu per satu
+    await locator.click({ force: true }).catch(() => {});
+    await locator.press('ControlOrMeta+A').catch(() => {});
+    await locator.press('Backspace').catch(() => {});
+    await locator.pressSequentially(expected, { delay: delayMs }).catch(() => {});
+    current = await locator.inputValue().catch(() => '');
+    if (current === expected) return true;
+
+    // 3. Fallback native setter + reset React _valueTracker
+    await locator
+      .evaluate((el, val) => {
+        el.focus();
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+        if (setter) setter.call(el, val);
+        else el.value = val;
+        const tracker = el._valueTracker;
+        if (tracker) tracker.setValue('');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }, expected)
+      .catch(() => {});
+    current = await locator.inputValue().catch(() => '');
+    if (current === expected) return true;
+
+    await page.waitForTimeout(450).catch(() => {});
   }
+  return false;
 }
 
 // ============================================================================
 // LOGIN FLOW STEPS (PER-ACCOUNT ISOLATED)
 // ============================================================================
 const EMAIL_INPUT_SELECTOR =
-  'input[type="email"], input[name="email"], input[name="identifier"], input[autocomplete="email"], input[placeholder*="email" i], input[placeholder*="surel" i], input[aria-label*="email" i]';
+  'input[type="email"]:not([type="hidden"]):not([disabled]), input[name="email"]:not([type="hidden"]):not([disabled]), input[name="identifier"]:not([type="hidden"]):not([disabled]), input[autocomplete="email"]:not([type="hidden"]):not([disabled]), input[autocomplete="username"]:not([type="hidden"]):not([disabled]), input[placeholder*="email" i]:not([type="hidden"]):not([disabled]), input[placeholder*="surel" i]:not([type="hidden"]):not([disabled]), input[placeholder*="ponsel" i]:not([type="hidden"]):not([disabled]), input[aria-label*="email" i]:not([type="hidden"]):not([disabled]), input[aria-label*="ponsel" i]:not([type="hidden"]):not([disabled])';
 
 async function openMuseReachFormAndSubmitEmail(session) {
   const { page, index, email } = session;
 
   ui.botSub(index, email, `Membuka ${MUSE_URL}...`);
   await page.goto(MUSE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForTimeout(1500);
+  await page.waitForLoadState('load', { timeout: 12000 }).catch(() => {});
+  await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+  await page.waitForTimeout(1000);
 
   let clickedSignIn = false;
   let emailFormReady = false;
@@ -389,37 +423,51 @@ async function openMuseReachFormAndSubmitEmail(session) {
     throw new Error('Form input email login di muse.ai tidak muncul.');
   }
 
-  const emailFound = await findVisibleLocatorInAllFrames(page, (scope) =>
-    scope.locator(EMAIL_INPUT_SELECTOR)
-  );
-  if (!emailFound) {
-    throw new Error('Kolom input email tidak ditemukan.');
-  }
+  const submitEmailOnce = async () => {
+    const emailFound = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator(EMAIL_INPUT_SELECTOR)
+    );
+    if (!emailFound) {
+      throw new Error('Kolom input email tidak ditemukan.');
+    }
 
-  ui.botSub(index, email, 'Mengisi email & menekan Continue...');
-  await typeHuman(emailFound.locator, email, 30);
-  await page.waitForTimeout(350);
+    const typedOk = await typeHuman(emailFound.locator, email, 30);
+    if (!typedOk) {
+      throw new Error('Gagal mengetik email ke kolom input (input tetap kosong).');
+    }
+    await page.waitForTimeout(350);
 
-  const continueBtn =
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator('button, [role="button"], input[type="submit"]').filter({
-        hasText: /^\s*(continue|lanjutkan|lanjut|berikutnya|next|kirim|submit)\s*$/i,
-      })
-    )) ||
-    (await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator('button[type="submit"], [role="button"]').filter({
-        hasText: /continue|lanjut|next|berikutnya/i,
-      })
-    ));
+    // Pastikan nilai tidak ter-reset oleh hydration React sebelum klik Lanjut
+    const latestVal = await emailFound.locator.inputValue().catch(() => '');
+    if (latestVal !== email) {
+      await typeHuman(emailFound.locator, email, 30);
+      await page.waitForTimeout(250);
+    }
 
-  if (continueBtn) {
-    await smartClick(continueBtn.locator);
-  } else {
-    await emailFound.locator.press('Enter');
-  }
+    const continueBtn =
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('button, [role="button"], input[type="submit"]').filter({
+          hasText: /^\s*(continue|lanjutkan|lanjut|berikutnya|next|kirim|submit)\s*$/i,
+        })
+      )) ||
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('button[type="submit"], [role="button"]').filter({
+          hasText: /continue|lanjut|next|berikutnya/i,
+        })
+      ));
+
+    if (continueBtn) {
+      await smartClick(continueBtn.locator);
+    } else {
+      await emailFound.locator.press('Enter');
+    }
+  };
+
+  ui.botSub(index, email, 'Mengisi email & menekan Lanjut/Continue...');
+  await submitEmailOnce();
 
   const otpPromptRegex =
-    /masukkan kode|enter your code|verification code|kode verifikasi|6-digit|kode 6 digit|kirim ulang kode|resend code/i;
+    /masukkan kode|enter your code|verification code|kode verifikasi|6-digit|kode 6 digit|kirim ulang kode|resend code|periksa email|check your email|kami mengirim kode|we sent a code/i;
   const otpInputSelector =
     'input[autocomplete="one-time-code"], input[inputmode="numeric"], input[maxlength="6"], input[maxlength="1"], input[placeholder*="kode" i], input[placeholder*="code" i], input[aria-label*="kode" i], input[aria-label*="code" i], input[type="tel"], input[type="number"]';
 
@@ -442,6 +490,20 @@ async function openMuseReachFormAndSubmitEmail(session) {
     if (emailErr) {
       const msg = (await emailErr.locator.innerText().catch(() => 'Email ditolak')).trim();
       throw new Error(`Email ditolak: ${msg}`);
+    }
+
+    // Jika masih bertahan di form email setelah beberapa detik (mis. terlambat hydration), isi ulang & kirim lagi
+    if (w === 4 || w === 10) {
+      const stillOnEmail = await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator(EMAIL_INPUT_SELECTOR)
+      );
+      const hasSpinner = await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('[role="progressbar"]')
+      );
+      if (stillOnEmail && !hasSpinner) {
+        ui.botSub(index, email, 'Form email belum berpindah, mengisi & klik Lanjut ulang...');
+        await submitEmailOnce().catch(() => {});
+      }
     }
 
     await page.waitForTimeout(850);
