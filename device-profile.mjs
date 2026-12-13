@@ -210,13 +210,17 @@ export function resolveDeviceProfile(executablePath, options = {}) {
     Math.min(3.5, Math.max(2, (Number.isFinite(densityRaw) && densityRaw > 0 ? densityRaw : 440) / 160)).toFixed(2)
   );
 
-  let viewport = { width: 393, height: 851 };
-  const wmSize = readWmSize();
-  if (wmSize && wmSize.width > 0 && wmSize.height > 0) {
-    const cssW = Math.round(wmSize.width / deviceScaleFactor);
-    const cssH = Math.round(wmSize.height / deviceScaleFactor);
-    if (cssW >= 340 && cssW <= 540 && cssH >= 640 && cssH <= 1100) {
-      viewport = { width: cssW, height: cssH };
+  const useMobileProfile = layout === 'mobile';
+
+  let viewport = useMobileProfile ? { width: 393, height: 851 } : { width: 1280, height: 900 };
+  if (useMobileProfile) {
+    const wmSize = readWmSize();
+    if (wmSize && wmSize.width > 0 && wmSize.height > 0) {
+      const cssW = Math.round(wmSize.width / deviceScaleFactor);
+      const cssH = Math.round(wmSize.height / deviceScaleFactor);
+      if (cssW >= 340 && cssW <= 540 && cssH >= 640 && cssH <= 1100) {
+        viewport = { width: cssW, height: cssH };
+      }
     }
   }
   if (Number(fileCfg.viewportWidth) > 0 && Number(fileCfg.viewportHeight) > 0) {
@@ -240,7 +244,6 @@ export function resolveDeviceProfile(executablePath, options = {}) {
   const baseLang = finalLocale.split(/[-_]/)[0] || 'id';
   const languages = Array.from(new Set([finalLocale, baseLang, 'en-US', 'en']));
 
-  const useMobileProfile = layout === 'mobile';
   const gpu = inferMobileGpu(hardwareHint, deviceMemory);
 
   const userAgent = useMobileProfile

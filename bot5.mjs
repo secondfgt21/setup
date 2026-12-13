@@ -279,6 +279,9 @@ async function captureErrorScreenshot(page, idx, email, tag) {
   const filename = `muse-login-err-${idx + 1}-${safeEmail}-${tag}-${Date.now()}.png`;
   const localPath = path.resolve(process.cwd(), filename);
   try {
+    await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {});
+    await page.waitForTimeout(600).catch(() => {});
+    ui.botSub(idx, email, `URL saat error: ${page.url()}`);
     await page.screenshot({ path: localPath, fullPage: true });
     ui.botSub(idx, email, `Screenshot error: ${filename}`);
     if (SAVE_ERROR_TO_SDCARD) {
@@ -820,10 +823,39 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
       isMuseMainAppUrl(currentUrl) &&
       cookieState.valid &&
       !hasMetaScreen &&
-      !hasDisclaimerScreen
+      !hasDisclaimerScreen &&
+      !hasSpinner
     ) {
-      reachedDashboard = true;
-      break;
+      // Pastikan muse.ai sudah selesai hydrate & tidak sedang client-side redirect ke /access
+      await page.waitForLoadState('load', { timeout: 8000 }).catch(() => {});
+      await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(2200).catch(() => {});
+
+      const settledUrl = page.url();
+      const settledMeta = Boolean(
+        await findVisibleLocatorInAllFrames(page, (scope) =>
+          scope.getByText(metaAccountScreenRegex)
+        )
+      );
+      const settledDisclaimer =
+        isMuseAccessUrl(settledUrl) ||
+        Boolean(
+          await findVisibleLocatorInAllFrames(page, (scope) =>
+            scope.getByText(disclaimerScreenRegex)
+          )
+        );
+      const settledCookies = await hasRequiredSessionCookies(context);
+
+      if (
+        isMuseMainAppUrl(settledUrl) &&
+        settledCookies.valid &&
+        !settledMeta &&
+        !settledDisclaimer
+      ) {
+        reachedDashboard = true;
+        break;
+      }
+      continue;
     }
 
     await page.waitForTimeout(950);
@@ -915,7 +947,7 @@ async function main() {
   const startedAt = Date.now();
   const executablePath = resolveChromiumExecutable();
   const device = resolveDeviceProfile(executablePath, {
-    layout: process.env.DEVICE_LAYOUT || 'mobile',
+    layout: process.env.DEVICE_LAYOUT || 'desktop',
     locale: BROWSER_LOCALE,
     log: ui,
   });
