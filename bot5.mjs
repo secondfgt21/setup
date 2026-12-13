@@ -574,7 +574,8 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
 
   for (let check = 0; check < 16; check++) {
     const cookieState = await hasRequiredSessionCookies(context);
-    if (cookieState.valid && /muse\.ai/i.test(page.url())) {
+    const onAuthPath = /\/(access|auth|login|consent|checkpoint)/i.test(page.url());
+    if (cookieState.valid && /^https?:\/\/([^/]+\.)?muse\.ai(\/|$)/i.test(page.url()) && !onAuthPath) {
       break;
     }
 
@@ -584,6 +585,19 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
     if (otpErr) {
       const errText = (await otpErr.locator.innerText().catch(() => 'OTP salah')).trim();
       throw new Error(`Verifikasi OTP gagal: ${errText}`);
+    }
+
+    const stillOnOtp =
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator(
+          'input[maxlength="1"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[maxlength="6"], input[placeholder*="kode" i], input[placeholder*="code" i], input[aria-label*="kode" i], input[aria-label*="code" i], input[type="tel"], input[type="number"]'
+        )
+      )) ||
+      (await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.getByText(/masukkan kode|enter your code|kode verifikasi|verification code/i)
+      ));
+    if (!stillOnOtp) {
+      break;
     }
 
     const isAutoSubmitting = await findVisibleLocatorInAllFrames(page, (scope) =>
@@ -625,8 +639,72 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
     await page.waitForTimeout(500);
   }
 
+  const metaAccountScreenRegex =
+    /lanjutkan dengan akun meta anda|continue with your meta account|kami menemukan akun meta yang terkait|we found a meta account|profil akan memiliki akses ke muse|profile will have access to muse/i;
+  const disclaimerScreenRegex =
+    /mulai menggunakan muse|start using muse|get started with muse|agen ai pribadi anda|your personal ai agent|anda memegang kendali|you['’]?re in control|dengan melanjutkan, anda menyetujui ketentuan muse/i;
+  const continueBtnRegex =
+    /^\s*(lanjut|lanjutkan|continue|setuju|agree|accept|terima|mulai|get started|allow|izinkan)\s*$/i;
+
+  const scrollAllContainersToBottom = async () => {
+    for (const scope of [page, ...page.frames()]) {
+      await scope
+        .evaluate(() => {
+          window.scrollTo(0, document.body?.scrollHeight || 9999);
+          document.querySelectorAll('*').forEach((el) => {
+            if (el.scrollHeight > el.clientHeight + 8) {
+              el.scrollTop = el.scrollHeight;
+            }
+          });
+        })
+        .catch(() => {});
+    }
+  };
+
+  const clickPostOtpContinue = async (requireScroll = false) => {
+    if (requireScroll) {
+      await scrollAllContainersToBottom();
+      await page.waitForTimeout(250).catch(() => {});
+    }
+
+    const btnFound = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.locator('button, [role="button"], input[type="submit"]').filter({
+        hasText: continueBtnRegex,
+      })
+    );
+    if (!btnFound) return false;
+
+    const isBtnDisabled = async () =>
+      btnFound.locator
+        .evaluate((el) => {
+          const style = window.getComputedStyle(el);
+          return (
+            el.hasAttribute('disabled') ||
+            el.getAttribute('aria-disabled') === 'true' ||
+            style.pointerEvents === 'none'
+          );
+        })
+        .catch(() => false);
+
+    if (await isBtnDisabled()) {
+      await scrollAllContainersToBottom();
+      for (let t = 0; t < 10; t++) {
+        await page.waitForTimeout(400).catch(() => {});
+        if (!(await isBtnDisabled())) break;
+      }
+    }
+
+    if (await isBtnDisabled()) return false;
+    await smartClick(btnFound.locator);
+    return true;
+  };
+
   let reachedDashboard = false;
-  for (let w = 0; w < 45; w++) {
+  let lastActionAt = 0;
+  let loggedMetaScreen = false;
+  let loggedDisclaimerScreen = false;
+
+  for (let w = 0; w < 60; w++) {
     const otpErr = await findVisibleLocatorInAllFrames(page, (scope) =>
       scope.getByText(otpErrRegex)
     );
@@ -635,25 +713,65 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
       throw new Error(`Verifikasi OTP gagal: ${errText}`);
     }
 
-    if (w >= 4 && w % 5 === 0) {
-      const consentBtn = await findVisibleLocatorInAllFrames(page, (scope) =>
-        scope.locator('button, [role="button"]').filter({
-          hasText: /^\s*(continue|lanjutkan|allow|izinkan)\s*$/i,
-        })
+    const currentUrl = page.url();
+    const isDisclaimerUrl = /\/access\/dis/i.test(currentUrl);
+    const hasMetaScreen = Boolean(
+      await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.getByText(metaAccountScreenRegex)
+      )
+    );
+    const hasDisclaimerScreen =
+      isDisclaimerUrl ||
+      Boolean(
+        await findVisibleLocatorInAllFrames(page, (scope) =>
+          scope.getByText(disclaimerScreenRegex)
+        )
       );
-      if (consentBtn && !/muse\.ai/i.test(page.url())) {
-        await smartClick(consentBtn.locator).catch(() => {});
+
+    if (hasMetaScreen && Date.now() - lastActionAt > 2200) {
+      if (!loggedMetaScreen) {
+        ui.botSub(index, email, 'Muncul "Lanjutkan dengan Akun Meta Anda", klik Lanjut...');
+        loggedMetaScreen = true;
+      }
+      const clicked = await clickPostOtpContinue(false).catch(() => false);
+      if (clicked) {
+        lastActionAt = Date.now();
+        await page.waitForTimeout(1200);
+        continue;
+      }
+    }
+
+    if (hasDisclaimerScreen && Date.now() - lastActionAt > 2200) {
+      if (!loggedDisclaimerScreen) {
+        ui.botSub(index, email, 'Muncul "Mulai menggunakan Muse", klik Lanjut...');
+        loggedDisclaimerScreen = true;
+      }
+      const clicked = await clickPostOtpContinue(true).catch(() => false);
+      if (clicked) {
+        lastActionAt = Date.now();
+        await page.waitForTimeout(1200);
+        continue;
+      }
+    }
+
+    const onMuseDomain = /^https?:\/\/([^/]+\.)?muse\.ai(\/|$)/i.test(currentUrl);
+    const onAuthPath = /\/(access|auth|login|consent|checkpoint)/i.test(currentUrl);
+    if ((!onMuseDomain || onAuthPath) && !hasMetaScreen && !hasDisclaimerScreen && w >= 3 && Date.now() - lastActionAt > 3000) {
+      const clickedFallback = await clickPostOtpContinue(false).catch(() => false);
+      if (clickedFallback) {
+        lastActionAt = Date.now();
+        await page.waitForTimeout(1200);
+        continue;
       }
     }
 
     const cookieState = await hasRequiredSessionCookies(context);
-    const onMuseDomain = /^https?:\/\/([^/]+\.)?muse\.ai(\/|$)/i.test(page.url());
-    if (onMuseDomain && cookieState.valid) {
+    if (onMuseDomain && cookieState.valid && !hasMetaScreen && !hasDisclaimerScreen && !isDisclaimerUrl) {
       reachedDashboard = true;
       break;
     }
 
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(950);
   }
 
   if (!reachedDashboard && /muse\.ai/i.test(page.url())) {
