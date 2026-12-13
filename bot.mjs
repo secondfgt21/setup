@@ -24,9 +24,8 @@ if (process.platform === 'android') {
 }
 
 const { chromium } = await import('playwright-core');
-import { createLogger } from './logger.mjs';
-
-const log = createLogger('BOT');
+import { initVpnSession } from './vpn.mjs';
+import { resolveDeviceProfile } from './device-profile.mjs';
 
 const SETTINGS_URL = 'https://payments.google.com/gp/w/u/0/home/settings';
 const HEADLESS = true;
@@ -210,31 +209,31 @@ const ui = {
   },
 
   step(tag, msg) {
-    log.step(`[${tag}] ${msg}`);
+    const t = `${C.dim}[${nowTime()}]${C.reset}`;
+    const badge = `${C.bold}${C.brightCyan}[${tag}]${C.reset}`;
+    this._print(`${t} ${badge} ${C.white}${msg}${C.reset}`);
     this.spin(msg);
   },
 
   ok(msg) {
-    this.stopSpin();
-    log.ok(msg);
+    this._print(`   ${C.brightGreen}✓${C.reset} ${C.green}${msg}${C.reset}`);
   },
 
   sub(msg) {
-    log.info(msg);
+    this._print(`   ${C.cyan}▸${C.reset} ${C.dim}${msg}${C.reset}`);
   },
 
   info(msg) {
-    log.info(msg);
+    this._print(`   ${C.brightBlue}ℹ${C.reset} ${C.cyan}${msg}${C.reset}`);
   },
 
   warn(msg) {
-    this.stopSpin();
-    log.warn(msg);
+    this._print(`   ${C.brightYellow}⚠${C.reset} ${C.yellow}${msg}${C.reset}`);
   },
 
   fail(msg) {
     this.stopSpin();
-    log.fail(msg);
+    this._print(`   ${C.brightRed}✖ ${msg}${C.reset}`);
   },
 
   async countdown(ms, label) {
@@ -1185,7 +1184,7 @@ async function cleanupGoogleFamily(page, accountLabel, getPassword, getOtp, getC
   return { removed: removedCount };
 }
 
-async function processAccount(account, index, total, stats) {
+async function processAccount(account, index, total, stats, vpn) {
   const accountStart = Date.now();
   let parsedAccount;
   try {
@@ -1211,31 +1210,48 @@ async function processAccount(account, index, total, stats) {
   ui.spin(`Menyiapkan browser Chromium untuk akun #${index + 1}...`);
 
   const executablePath = resolveChromiumExecutable();
-  const browser = await chromium.launch({
-    executablePath,
-    headless: HEADLESS,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--no-zygote',
-      '--disable-blink-features=AutomationControlled',
-      '--disable-popup-blocking',
-      '--window-size=1280,900',
-    ],
-  });
-
-  const context = await browser.newContext({
+  const device = resolveDeviceProfile(executablePath, {
+    layout: process.env.DEVICE_LAYOUT || 'mobile',
     locale: BROWSER_LOCALE,
-    viewport: { width: 1280, height: 900 },
-    permissions: useWebsiteTab ? ['clipboard-read', 'clipboard-write'] : [],
-    userAgent:
-      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    log: ui,
   });
+  const baseLaunchArgs = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--no-zygote',
+    '--disable-blink-features=AutomationControlled',
+    '--disable-popup-blocking',
+    `--lang=${device.locale}`,
+    `--window-size=${device.viewport.width},${device.viewport.height}`,
+  ];
+  const launchOpts = vpn
+    ? vpn.getLaunchOptions({
+        executablePath,
+        headless: HEADLESS,
+        args: baseLaunchArgs,
+      })
+    : {
+        executablePath,
+        headless: HEADLESS,
+        args: baseLaunchArgs,
+      };
+  const browser = await chromium.launch(launchOpts);
+
+  const context = await browser.newContext(
+    device.getContextOptions({
+      permissions: useWebsiteTab ? ['clipboard-read', 'clipboard-write'] : [],
+    })
+  );
+
+  if (vpn) {
+    await vpn.verifyBrowserIp(context);
+  }
+
+  await device.applyStealth(context);
 
   await context.addInitScript(() => {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     // Tangkap teks yang disalin website lewat navigator.clipboard.writeText / execCommand
     // agar selalu terbaca di Chromium headless Termux tanpa bergantung clipboard OS.
     window.__lastCopiedText = '';
@@ -1441,8 +1457,8 @@ async function processAccount(account, index, total, stats) {
       ui.sub('Mengarahkan ulang ke halaman settings target...');
       await page.goto(SETTINGS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
     }
-    await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-    await page.waitForTimeout(400);
+    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+    await page.waitForTimeout(3000);
     ui.sub(`Halaman aktif: ${shortUrl(page.url())}`);
 
     // [LANGKAH 7] Tunggu konten settings/iframe termuat, cek apakah akun tidak punya profil pembayaran, lalu scroll & cari "Tutup profil pembayaran"
@@ -1476,7 +1492,7 @@ async function processAccount(account, index, total, stats) {
         scope.getByText(/profil pembayaran|payments profile|pengaturan|settings/i)
       );
       if (hasSettingsText) break;
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(1000);
     }
 
     const closeProfileRegex = /tutup profil pembayaran|close payments? profile/i;
@@ -1485,7 +1501,7 @@ async function processAccount(account, index, total, stats) {
     if (!paymentsProfileCleared) {
       for (let scrollTry = 0; scrollTry < 10; scrollTry++) {
         await scrollAllFramesToBottom(page);
-        await page.waitForTimeout(350);
+        await page.waitForTimeout(1200);
 
         foundCloseLink = await findVisibleLocatorInAllFrames(page, (scope) =>
           scope.locator('a, button, [role="button"], [role="link"]').filter({ hasText: closeProfileRegex })
@@ -1711,7 +1727,7 @@ async function processAccount(account, index, total, stats) {
         }
       }
 
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(1000);
     }
 
     if (!modalFound) {
@@ -1720,7 +1736,7 @@ async function processAccount(account, index, total, stats) {
 
     ui.sub('Modal terdeteksi, scroll ke paling bawah...');
     await scrollAllFramesToBottom(page);
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(1200);
 
     // [LANGKAH 11] Pilih alasan "Saya tidak perlu profil ini (lagi)" / "I don't need this profile anymore"
     currentStep = 'Langkah 11: Pilih Alasan Penutupan';
@@ -1805,14 +1821,14 @@ async function processAccount(account, index, total, stats) {
             }
           }
         }
-        await page.waitForTimeout(250);
+        await page.waitForTimeout(900);
 
         reasonOption = await findReasonOption();
         if (reasonOption) break;
 
         // Fallback keyboard jika klik fokus membuka menu lewat ArrowDown / Space
         await trigger.locator.press('ArrowDown').catch(() => {});
-        await page.waitForTimeout(200);
+        await page.waitForTimeout(700);
         reasonOption = await findReasonOption();
         if (reasonOption) break;
       }
@@ -1821,7 +1837,7 @@ async function processAccount(account, index, total, stats) {
         for (let waitOpt = 0; waitOpt < 5; waitOpt++) {
           reasonOption = await findReasonOption();
           if (reasonOption) break;
-          await page.waitForTimeout(250);
+          await page.waitForTimeout(800);
         }
       }
     }
@@ -1956,16 +1972,23 @@ async function main() {
   };
   const startedAt = Date.now();
 
-  process.on('SIGINT', () => {
+  ui.banner(accounts.length);
+
+  const vpn = await initVpnSession(ui);
+
+  process.on('SIGINT', async () => {
     ui.stopSpin();
     ui.warn('Proses dihentikan oleh pengguna (SIGINT).');
+    await vpn.close();
     process.exit(130);
   });
 
-  ui.banner(accounts.length);
-
-  for (let i = 0; i < accounts.length; i++) {
-    await processAccount(accounts[i], i, accounts.length, stats);
+  try {
+    for (let i = 0; i < accounts.length; i++) {
+      await processAccount(accounts[i], i, accounts.length, stats, vpn);
+    }
+  } finally {
+    await vpn.close();
   }
 
   ui.summary(accounts.length, stats, Date.now() - startedAt);

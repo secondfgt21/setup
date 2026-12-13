@@ -11,36 +11,9 @@ if (process.platform === 'android') {
   process.env.XDG_CACHE_HOME ||= path.join(os.homedir(), '.cache');
 }
 
-function loadDotEnv() {
-  const envPath = path.resolve(process.cwd(), '.env');
-  if (!fs.existsSync(envPath)) return;
-  try {
-    const content = fs.readFileSync(envPath, 'utf-8');
-    for (const rawLine of content.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#')) continue;
-      const eqIdx = line.indexOf('=');
-      if (eqIdx <= 0) continue;
-      const key = line.slice(0, eqIdx).trim();
-      let val = line.slice(eqIdx + 1).trim();
-      if (
-        (val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))
-      ) {
-        val = val.slice(1, -1);
-      }
-      if (process.env[key] === undefined) {
-        process.env[key] = val;
-      }
-    }
-  } catch {
-    // Ignore .env parse errors
-  }
-}
-
-loadDotEnv();
-
 const { chromium } = await import('playwright-core');
+import { initVpnSession } from './vpn.mjs';
+import { resolveDeviceProfile } from './device-profile.mjs';
 
 const TARGET_URL =
   'https://accounts.google.com/v3/signin/challenge/pwd?TL=AAxq8ntbx332yw4K3k6EYfzGgTlj2HOHKIz0ixov9d5QmPfp1O9GxPg8eawWdFqo&checkConnection=youtube%3A295&checkedDomains=youtube&cid=1&continue=https%3A%2F%2Fplay.google.com%2Fweb%2Fstore%2Fpaymentmethods%3Fpli%3D1&dsh=S1578366593%3A1795129437713684&flowEntry=AddSession&flowName=GlifWebSignIn&pstMsg=1&service=googleplay';
@@ -48,36 +21,9 @@ const FALLBACK_IDENTIFIER_URL =
   'https://accounts.google.com/v3/signin/identifier?continue=https%3A%2F%2Fplay.google.com%2Fweb%2Fstore%2Fpaymentmethods%3Fpli%3D1&flowEntry=AddSession&flowName=GlifWebSignIn&service=googleplay';
 
 const HEADLESS = true;
-const CONCURRENCY = Math.max(1, Number.parseInt(process.env.CHECK_CONCURRENCY || '3', 10) || 3);
-const BROWSER_RESTART_EVERY = Math.max(
-  1,
-  Number.parseInt(process.env.BROWSER_RESTART_EVERY || '18', 10) || 18
-);
-const CHECK_TIMEOUT_MS = Math.max(
-  5000,
-  Number.parseInt(process.env.CHECK_TIMEOUT_MS || '18000', 10) || 18000
-);
-
-const BLOCKED_RESOURCE_TYPES = new Set(['image', 'stylesheet', 'font', 'media']);
-
-const EMAIL_INPUT_SELECTOR =
-  'input[name="identifier"]:not([type="hidden"]):not([aria-hidden="true"]), input[type="email"]:not([type="hidden"]):not([aria-hidden="true"])';
-const PWD_SELECTOR =
-  'input[name="Passwd"]:not([type="hidden"]):not([aria-hidden="true"]), input[type="password"]:not([name="hiddenPassword"]):not([type="hidden"]):not([aria-hidden="true"])';
-const CAPTCHA_LOCATOR_SELECTOR =
-  'iframe[src*="recaptcha"], iframe[title*="reCAPTCHA" i], .g-recaptcha, #captchaimg';
-const NEXT_BTN_SELECTOR =
-  '#identifierNext button, #identifierNext, button:has-text("Berikutnya"), button:has-text("Next")';
-
-const CAPTCHA_TEXT_REGEX =
-  /konfirmasi bahwa anda bukan robot|confirm you['’]?re not a robot|saya bukan robot|i['’]?m not a robot|ketik teks yang anda lihat|type the text you hear or see/i;
-const ACCOUNT_INVALID_REGEX =
-  /tidak dapat menemukan akun google anda|couldn['’]?t find your google account|akun anda telah dinonaktifkan|your account has been disabled/i;
-const SIGNIN_RESPONSE_URL_REGEX =
-  /\/_\/signin\/|\/AccountsSignInUi\/data\/batchexecute|\/v3\/signin\/challenge\/(pwd|recaptcha|captcha)/i;
 
 // ============================================================================
-// TERMINAL FORMATTING & LIVE BATCH RENDERER
+// INTERACTIVE TERMINAL UI / LOGGER (TERMUX & DESKTOP FRIENDLY)
 // ============================================================================
 const USE_COLOR = !process.env.NO_COLOR;
 const IS_TTY = Boolean(process.stdout.isTTY);
@@ -97,12 +43,21 @@ const C = {
   white: USE_COLOR ? '\x1b[97m' : '',
 };
 
-function nowTime() {
-  const now = new Date();
-  const hh = String(now.getHours()).padStart(2, '0');
-  const mm = String(now.getMinutes()).padStart(2, '0');
-  const ss = String(now.getSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss}`;
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+function getBoxWidth() {
+  const cols = process.stdout.columns || 52;
+  return Math.max(38, Math.min(cols - 2, 66));
+}
+
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+function fitLine(str, maxLen) {
+  const plain = stripAnsi(str);
+  if (plain.length <= maxLen) return str;
+  return `${plain.slice(0, Math.max(1, maxLen - 1))}…`;
 }
 
 function formatDuration(ms) {
@@ -113,114 +68,143 @@ function formatDuration(ms) {
   return `${m}m ${s}s`;
 }
 
-function clipPlain(str, maxLen) {
-  const s = String(str || '');
-  if (s.length <= maxLen) return s;
-  return `${s.slice(0, Math.max(1, maxLen - 1))}…`;
+function buildBar(ratio, width = 12) {
+  const clamped = Math.max(0, Math.min(1, ratio));
+  const filled = Math.round(clamped * width);
+  return `${C.brightCyan}${'█'.repeat(filled)}${C.dim}${'░'.repeat(width - filled)}${C.reset}`;
 }
 
-function clipAnsiLine(ansiStr, maxCols) {
-  if (!IS_TTY || !maxCols || maxCols < 20) return ansiStr;
-  let visible = 0;
-  let out = '';
-  let i = 0;
-  let truncated = false;
-  while (i < ansiStr.length) {
-    if (ansiStr[i] === '\x1b' && ansiStr[i + 1] === '[') {
-      const mIdx = ansiStr.indexOf('m', i);
-      if (mIdx !== -1) {
-        out += ansiStr.slice(i, mIdx + 1);
-        i = mIdx + 1;
-        continue;
-      }
-    }
-    if (visible >= maxCols - 1) {
-      truncated = true;
-      break;
-    }
-    out += ansiStr[i];
-    visible += 1;
-    i += 1;
-  }
-  if (truncated) {
-    return `${out}…${C.reset}`;
-  }
-  return out;
+function nowTime() {
+  return new Date().toTimeString().slice(0, 8);
 }
 
-function createBatchDisplay(sessionNum, startIdx, batchEmails, totalEmails) {
-  const startNum = startIdx + 1;
-  const endNum = startIdx + batchEmails.length;
-  const headerText = `sesi ${sessionNum} (${startNum}-${endNum} / ${totalEmails})`;
-  const rows = batchEmails.map((email, i) => ({
-    workerLabel: `W${i + 1}`,
-    email,
-    status: `${C.dim}⏳ Menunggu giliran...${C.reset}`,
-  }));
+const ui = {
+  _timer: null,
+  _frame: 0,
+  _spinText: '',
+  _spinStart: 0,
 
-  let renderedOnce = false;
-  const totalLines = rows.length + 2; // header + N workers + separator
+  _clearLine() {
+    if (IS_TTY) {
+      process.stdout.write('\r\x1b[2K');
+    }
+  },
 
-  function formatRowLine(row) {
-    const wTag = `${C.bold}${C.brightCyan}${row.workerLabel}${C.reset}`;
-    const mail = `${C.white}${row.email}${C.reset}`;
-    return `${wTag} ${C.dim}|${C.reset} ${mail} ${C.dim}|${C.reset} ${row.status}`;
-  }
+  _renderSpin() {
+    if (!IS_TTY || !this._spinText) return;
+    const frame = SPINNER_FRAMES[this._frame % SPINNER_FRAMES.length];
+    this._frame += 1;
+    const elapsed = ((Date.now() - this._spinStart) / 1000).toFixed(1);
+    const maxCols = Math.max(24, (process.stdout.columns || 52) - 12);
+    const label = fitLine(this._spinText, maxCols);
+    process.stdout.write(`\r\x1b[2K${C.brightCyan}${frame}${C.reset} ${label} ${C.dim}(${elapsed}s)${C.reset}`);
+  },
 
-  function renderInPlace() {
+  spin(text) {
+    this._spinText = String(text || '');
+    this._spinStart = Date.now();
     if (!IS_TTY) return;
-    const cols = Math.max(36, (process.stdout.columns || 80) - 1);
-    const lines = [
-      clipAnsiLine(`${C.bold}${C.brightCyan}${headerText}${C.reset}`, cols),
-      ...rows.map((r) => clipAnsiLine(formatRowLine(r), cols)),
-      `${C.dim}----------------${C.reset}`,
-    ];
-
-    let buf = '';
-    if (renderedOnce) {
-      buf += `\x1b[${totalLines}A\r`;
+    if (!this._timer) {
+      this._timer = setInterval(() => this._renderSpin(), 90);
+      if (this._timer.unref) this._timer.unref();
     }
-    for (const line of lines) {
-      buf += `\x1b[2K${line}\n`;
+    this._renderSpin();
+  },
+
+  updateSpin(text) {
+    this._spinText = String(text || '');
+    if (IS_TTY) this._renderSpin();
+  },
+
+  stopSpin() {
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
     }
-    renderedOnce = true;
-    process.stdout.write(buf);
-  }
+    this._spinText = '';
+    this._clearLine();
+  },
 
-  return {
-    init() {
-      if (IS_TTY) {
-        process.stdout.write('\x1b[?25l');
-        renderInPlace();
-      } else {
-        console.log(`${C.bold}${C.brightCyan}${headerText}${C.reset}`);
-      }
-    },
-    setWorkerStatus(workerIdx, statusText) {
-      rows[workerIdx].status = statusText;
-      if (IS_TTY) {
-        renderInPlace();
-      }
-    },
-    emitNonTtyFinal(workerIdx) {
-      if (!IS_TTY) {
-        console.log(formatRowLine(rows[workerIdx]));
-      }
-    },
-    finish() {
-      if (IS_TTY) {
-        renderInPlace();
-        process.stdout.write('\x1b[?25h');
-      } else {
-        console.log(`${C.dim}----------------${C.reset}`);
-      }
-    },
-  };
-}
+  _print(line) {
+    this._clearLine();
+    process.stdout.write(`${line}\n`);
+    if (IS_TTY && this._spinText) {
+      this._renderSpin();
+    }
+  },
 
-// ============================================================================
-// CHROMIUM & FILE QUEUE MANAGER (LIVE.TXT / DIE.TXT / EMAILS.TXT)
-// ============================================================================
+  box(lines, borderColor = C.cyan) {
+    this.stopSpin();
+    const w = getBoxWidth();
+    const inner = w - 4;
+    const top = `${borderColor}┌${'─'.repeat(w - 2)}┐${C.reset}`;
+    const bot = `${borderColor}└${'─'.repeat(w - 2)}┘${C.reset}`;
+    process.stdout.write(`\n${top}\n`);
+    for (const raw of lines) {
+      const plainLen = stripAnsi(raw).length;
+      if (plainLen <= inner) {
+        const pad = ' '.repeat(inner - plainLen);
+        process.stdout.write(`${borderColor}│${C.reset} ${raw}${pad} ${borderColor}│${C.reset}\n`);
+      } else {
+        const clipped = fitLine(stripAnsi(raw), inner);
+        const pad = ' '.repeat(Math.max(0, inner - clipped.length));
+        process.stdout.write(`${borderColor}│${C.reset} ${clipped}${pad} ${borderColor}│${C.reset}\n`);
+      }
+    }
+    process.stdout.write(`${bot}\n\n`);
+  },
+
+  banner(fileName, totalEmails) {
+    this.box(
+      [
+        `${C.bold}${C.brightCyan}GOOGLE EMAIL LIVE / DIE CHECKER${C.reset}`,
+        `${C.dim}Sumber :${C.reset} ${C.white}${fileName}${C.reset} ${C.dim}(${totalEmails} email)${C.reset}`,
+        `${C.dim}Output :${C.reset} ${C.brightGreen}live.txt${C.reset} ${C.dim}&${C.reset} ${C.brightYellow}die.txt${C.reset}`,
+      ],
+      C.brightCyan
+    );
+  },
+
+  result(index, total, status, email, reason, elapsedMs) {
+    const padNum = String(index + 1).padStart(String(total).length, '0');
+    const t = `${C.dim}[${nowTime()}]${C.reset}`;
+    const idxTag = `${C.dim}[${padNum}/${total}]${C.reset}`;
+    const dur = `${C.dim}(${formatDuration(elapsedMs)})${C.reset}`;
+    if (status === 'live') {
+      this._print(`${t} ${idxTag} ${C.bold}${C.brightGreen}✓ LIVE${C.reset} ${C.white}${email}${C.reset} ${dur}`);
+      this._print(`   ${C.green}▸ ${reason}${C.reset}`);
+    } else {
+      this._print(`${t} ${idxTag} ${C.bold}${C.brightRed}✖ DIE ${C.reset} ${C.yellow}${email}${C.reset} ${dur}`);
+      this._print(`   ${C.dim}▸ ${reason}${C.reset}`);
+    }
+  },
+
+  warn(msg) {
+    this._print(`${C.brightYellow}⚠ ${msg}${C.reset}`);
+  },
+
+  fail(msg) {
+    this.stopSpin();
+    this._print(`${C.brightRed}✖ ${msg}${C.reset}`);
+  },
+
+  summary(checked, total, liveCount, dieCount, totalMs) {
+    const ratio = checked / Math.max(1, total);
+    const pct = Math.round(ratio * 100);
+    const liveRate = checked > 0 ? Math.round((liveCount / checked) * 100) : 0;
+    const bar = buildBar(ratio, 12);
+    this.box(
+      [
+        `${C.bold}${C.brightCyan}RINGKASAN CEK EMAIL${C.reset}  ${bar} ${C.brightCyan}${pct}%${C.reset}`,
+        `${C.dim}Diproses :${C.reset} ${C.white}${checked}/${total}${C.reset} ${C.dim}(${formatDuration(totalMs)})${C.reset}`,
+        `${C.brightGreen}✓ LIVE   :${C.reset} ${liveCount} ${C.dim}(${liveRate}%) -> live.txt${C.reset}`,
+        `${C.brightRed}✖ DIE    :${C.reset} ${dieCount} ${C.dim}-> die.txt${C.reset}`,
+      ],
+      liveCount > 0 ? C.brightGreen : C.yellow
+    );
+  },
+};
+
 function resolveChromiumExecutable() {
   const candidates = [
     process.env.CHROMIUM_PATH,
@@ -248,7 +232,7 @@ function resolveChromiumExecutable() {
 }
 
 function loadEmailList() {
-  const fileCandidates = ['emails.txt', 'email.txt', 'email'];
+  const fileCandidates = ['email', 'email.txt', 'emails.txt'];
   let chosenPath = null;
   for (const name of fileCandidates) {
     const p = path.resolve(process.cwd(), name);
@@ -259,507 +243,347 @@ function loadEmailList() {
   }
 
   if (!chosenPath) {
-    throw new Error('File daftar email tidak ditemukan! Buat file "emails.txt" berisi email per baris.');
+    throw new Error('File daftar email tidak ditemukan! Buat file "email" atau "email.txt" berisi email per baris.');
   }
 
-  const rawLines = fs.readFileSync(chosenPath, 'utf-8').split(/\r?\n/);
-  while (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
-    rawLines.pop();
-  }
-
-  const emails = rawLines
+  const lines = fs
+    .readFileSync(chosenPath, 'utf-8')
+    .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('#'));
 
-  if (emails.length === 0) {
+  if (lines.length === 0) {
     throw new Error(`File "${path.basename(chosenPath)}" kosong.`);
   }
 
-  return { filePath: chosenPath, emails, rawLines };
+  return { filePath: chosenPath, emails: lines };
 }
 
-function loadNormalizedSetAndNormalizeTrailingNewline(targetPath) {
-  const set = new Set();
-  if (!fs.existsSync(targetPath)) {
-    fs.writeFileSync(targetPath, '', 'utf-8');
-    return set;
-  }
-
-  const raw = fs.readFileSync(targetPath, 'utf-8');
-  if (raw.length > 0 && !raw.endsWith('\n')) {
-    fs.appendFileSync(targetPath, '\n', 'utf-8');
-  }
-  for (const line of raw.split(/\r?\n/)) {
-    const clean = line.trim().toLowerCase();
-    if (clean) set.add(clean);
-  }
-  return set;
+function saveResults(liveList, dieList) {
+  const livePath = path.resolve(process.cwd(), 'live.txt');
+  const diePath = path.resolve(process.cwd(), 'die.txt');
+  fs.writeFileSync(livePath, liveList.join('\n') + (liveList.length ? '\n' : ''), 'utf-8');
+  fs.writeFileSync(diePath, dieList.join('\n') + (dieList.length ? '\n' : ''), 'utf-8');
 }
 
-function createQueueFileManager(sourcePath, initialRawLines, livePath, diePath) {
-  const remainingLines = [...initialRawLines];
-  const liveSet = loadNormalizedSetAndNormalizeTrailingNewline(livePath);
-  const dieSet = loadNormalizedSetAndNormalizeTrailingNewline(diePath);
-  let writeChain = Promise.resolve();
+const EMAIL_INPUT_SELECTOR = 'input[name="identifier"]:not([type="hidden"]), input[type="email"]:not([type="hidden"])';
 
-  function enqueue(task) {
-    const next = writeChain.then(task);
-    writeChain = next.catch(() => {});
-    return next;
+async function waitForUiSettle(page, maxWaitMs = 1800) {
+  const scrim = page.locator('div.ZQxJQe[jsname="OQ2Y6"], [aria-busy="true"]').first();
+  if (await scrim.isVisible().catch(() => false)) {
+    await scrim.waitFor({ state: 'hidden', timeout: maxWaitMs }).catch(() => {});
   }
+  await page.waitForTimeout(350);
+}
 
-  async function rewriteSourceAtomically() {
-    const content = remainingLines.length > 0 ? `${remainingLines.join('\n')}\n` : '';
-    const tmpPath = `${sourcePath}.tmp`;
-    try {
-      await fs.promises.writeFile(tmpPath, content, 'utf-8');
-      await fs.promises.rename(tmpPath, sourcePath);
-    } catch {
-      await fs.promises.unlink(tmpPath).catch(() => {});
-      await fs.promises.writeFile(sourcePath, content, 'utf-8');
+async function returnToIdentifierScreen(page, previousEmail, onPhase = () => {}) {
+  const getVisibleEmailInput = () => page.locator(EMAIL_INPUT_SELECTOR).first();
+
+  if (await getVisibleEmailInput().isVisible().catch(() => false)) {
+    await waitForUiSettle(page);
+    if (await getVisibleEmailInput().isVisible().catch(() => false)) {
+      return getVisibleEmailInput();
     }
   }
 
-  return {
-    recordResult(email, outcome) {
-      if (outcome !== 'LIVE' && outcome !== 'DIE') {
-        return Promise.resolve();
-      }
-      return enqueue(async () => {
-        const norm = email.trim().toLowerCase();
-        if (outcome === 'LIVE') {
-          if (!liveSet.has(norm)) {
-            liveSet.add(norm);
-            await fs.promises.appendFile(livePath, `${email}\n`, 'utf-8');
-          }
-        } else {
-          if (!dieSet.has(norm)) {
-            dieSet.add(norm);
-            await fs.promises.appendFile(diePath, `${email}\n`, 'utf-8');
-          }
-        }
-
-        const rmIdx = remainingLines.findIndex((line) => line.trim().toLowerCase() === norm);
-        if (rmIdx !== -1) {
-          remainingLines.splice(rmIdx, 1);
-          await rewriteSourceAtomically();
-        }
-      });
-    },
-    flush() {
-      return writeChain;
-    },
-    remainingCount() {
-      return remainingLines.filter((line) => {
-        const t = line.trim();
-        return t && !t.startsWith('#');
-      }).length;
-    },
-  };
-}
-
-// ============================================================================
-// BROWSER MANAGER (STATELESS CONTEXT + PERIODIC BROWSER RESTART)
-// ============================================================================
-function createBrowserManager(executablePath) {
-  let browser = null;
-  let activeLeases = 0;
-  let completedInCycle = 0;
-  let restartingPromise = null;
-  const idleWaiters = [];
-
-  const launchArgs = [
-    '--no-sandbox',
-    '--disable-setuid-sandbox',
-    '--disable-dev-shm-usage',
-    '--disable-gpu',
-    '--no-zygote',
-    '--disable-blink-features=AutomationControlled',
-    '--window-size=1280,900',
-  ];
-
-  async function launchFreshBrowser() {
-    browser = await chromium.launch({
-      executablePath,
-      headless: HEADLESS,
-      args: launchArgs,
-    });
-    completedInCycle = 0;
-  }
-
-  function waitForAllLeasesReleased() {
-    if (activeLeases === 0) return Promise.resolve();
-    return new Promise((resolve) => idleWaiters.push(resolve));
-  }
-
-  function notifyIfIdle() {
-    if (activeLeases === 0 && idleWaiters.length > 0) {
-      while (idleWaiters.length > 0) {
-        const resolve = idleWaiters.shift();
-        resolve();
-      }
-    }
-  }
-
-  async function restartBrowser() {
-    if (restartingPromise) return restartingPromise;
-    restartingPromise = (async () => {
-      await waitForAllLeasesReleased();
-      if (browser) {
-        await browser.close().catch(() => {});
-        browser = null;
-      }
-      await launchFreshBrowser();
-    })();
-    try {
-      await restartingPromise;
-    } finally {
-      restartingPromise = null;
-    }
-  }
-
-  return {
-    async init() {
-      await launchFreshBrowser();
-    },
-
-    async acquireLease() {
-      while (true) {
-        if (restartingPromise) {
-          await restartingPromise;
-          continue;
-        }
-        if (!browser || !browser.isConnected()) {
-          await restartBrowser();
-          continue;
-        }
-        if (completedInCycle >= BROWSER_RESTART_EVERY) {
-          await restartBrowser();
-          continue;
-        }
-        activeLeases += 1;
-        return browser;
-      }
-    },
-
-    releaseLease() {
-      activeLeases = Math.max(0, activeLeases - 1);
-      completedInCycle += 1;
-      notifyIfIdle();
-    },
-
-    async close() {
-      if (restartingPromise) {
-        await restartingPromise.catch(() => {});
-      }
-      if (browser) {
-        await browser.close().catch(() => {});
-        browser = null;
-      }
-    },
-  };
-}
-
-// ============================================================================
-// CORE CHECKER LOGIC (FAST NAVIGATION + PROMISE.RACE)
-// ============================================================================
-function startOutcomeWaiter(page, timeoutMs) {
-  let settled = false;
-  let timer = null;
-
-  const pwdLoc = page.locator(PWD_SELECTOR).first();
-  const captchaLoc = page.locator(CAPTCHA_LOCATOR_SELECTOR).first();
-  const captchaTextLoc = page.getByText(CAPTCHA_TEXT_REGEX).first();
-  const invalidLoc = page.getByText(ACCOUNT_INVALID_REGEX).first();
-
-  const neverSettle = new Promise(() => {});
-
-  const mapRacer = (promise, resolver) =>
-    promise.then(
-      () => (settled ? neverSettle : resolver()),
-      () => neverSettle
+  onPhase(`Klik modal ${previousEmail || 'akun'} untuk kembali...`);
+  const chipCandidates = [];
+  if (previousEmail) {
+    chipCandidates.push(
+      page.locator(`[data-identifier="${previousEmail}"], [data-email="${previousEmail}"]`),
+      page.locator('[role="button"], button, [role="link"], [aria-haspopup]').filter({ hasText: previousEmail }),
+      page.getByText(previousEmail, { exact: true })
     );
+  }
+  // Cadangan: chip email apa pun yang terlihat di bagian atas form login Google
+  chipCandidates.push(
+    page.locator('[data-identifier*="@"], [data-email*="@"]'),
+    page.locator('[role="button"][aria-haspopup], button[aria-haspopup]').filter({ hasText: /@/ })
+  );
 
-  const responseWaiter = (async () => {
-    const deadline = Date.now() + timeoutMs;
-    while (!settled && Date.now() < deadline) {
-      const remaining = Math.max(100, deadline - Date.now());
-      const res = await page
-        .waitForResponse(
-          (r) =>
-            SIGNIN_RESPONSE_URL_REGEX.test(r.url()) &&
-            r.status() >= 200 &&
-            r.status() < 500,
-          { timeout: remaining }
-        )
-        .catch(() => null);
-
-      if (!res || settled) break;
-
-      const url = res.url().toLowerCase();
-      if (url.includes('/challenge/pwd')) {
-        return { status: 'live', reason: 'Password tersedia' };
+  let clickedChip = false;
+  for (const loc of chipCandidates) {
+    const target = loc.first();
+    if (await target.isVisible().catch(() => false)) {
+      try {
+        await target.click({ timeout: 3500 });
+      } catch {
+        await target.click({ force: true, timeout: 3500 }).catch(() => {});
       }
-      if (url.includes('/challenge/recaptcha') || url.includes('/challenge/captcha')) {
-        return { status: 'die', reason: 'Captcha' };
-      }
+      clickedChip = true;
+      break;
+    }
+  }
 
-      const body = await res.text().catch(() => '');
-      if (!body) continue;
+  if (clickedChip) {
+    // Tunggu sebentar agar transisi/chooser muncul stabil
+    await page.waitForTimeout(450);
 
-      if (ACCOUNT_INVALID_REGEX.test(body)) {
-        return { status: 'die', reason: 'Tidak ditemukan' };
-      }
-      if (CAPTCHA_TEXT_REGEX.test(body) || /\/challenge\/recaptcha\b/i.test(body)) {
-        return { status: 'die', reason: 'Captcha' };
-      }
-      if (/\/challenge\/pwd\b/i.test(body)) {
-        return { status: 'live', reason: 'Password tersedia' };
+    // Jika muncul daftar akun ("Gunakan akun lain" / "Use another account"), klik opsi tersebut
+    const anotherAcc = page
+      .locator('li, [role="link"], [role="button"], button, div[data-identifier=""]')
+      .filter({ hasText: /gunakan akun lain|use another account/i })
+      .first();
+    if (await anotherAcc.isVisible().catch(() => false)) {
+      await anotherAcc.click({ force: true }).catch(() => {});
+    }
+
+    const appeared = await getVisibleEmailInput()
+      .waitFor({ state: 'visible', timeout: 5000 })
+      .then(() => true)
+      .catch(() => false);
+    if (appeared) {
+      await waitForUiSettle(page);
+      if (await getVisibleEmailInput().isVisible().catch(() => false)) {
+        return getVisibleEmailInput();
       }
     }
-    return neverSettle;
-  })();
-
-  const timeoutPromise = new Promise((resolve) => {
-    timer = setTimeout(() => {
-      resolve({
-        status: 'timeout',
-        isTimeout: true,
-        reason: 'Timeout menunggu respons Google',
-      });
-    }, timeoutMs);
-    if (timer.unref) timer.unref();
-  });
-
-  const racePromise = Promise.race([
-    responseWaiter,
-    mapRacer(pwdLoc.waitFor({ state: 'visible', timeout: timeoutMs }), () => ({
-      status: 'live',
-      reason: 'Password tersedia',
-    })),
-    mapRacer(captchaLoc.waitFor({ state: 'visible', timeout: timeoutMs }), () => ({
-      status: 'die',
-      reason: 'Captcha',
-    })),
-    mapRacer(captchaTextLoc.waitFor({ state: 'visible', timeout: timeoutMs }), () => ({
-      status: 'die',
-      reason: 'Captcha',
-    })),
-    mapRacer(invalidLoc.waitFor({ state: 'visible', timeout: timeoutMs }), () => ({
-      status: 'die',
-      reason: 'Tidak ditemukan',
-    })),
-    timeoutPromise,
-  ]).finally(() => {
-    settled = true;
-    if (timer) clearTimeout(timer);
-  });
-
-  return racePromise;
-}
-
-async function openIdentifierInput(page) {
-  await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  const firstInput = page.locator(EMAIL_INPUT_SELECTOR).first();
-  const hasEmailBox = await firstInput
-    .waitFor({ state: 'visible', timeout: 6000 })
-    .then(() => true)
-    .catch(() => false);
-
-  if (hasEmailBox) {
-    return firstInput;
   }
 
-  await page.goto(FALLBACK_IDENTIFIER_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  const fallbackInput = page.locator(EMAIL_INPUT_SELECTOR).first();
-  await fallbackInput.waitFor({ state: 'visible', timeout: 15000 });
-  return fallbackInput;
-}
-
-async function checkEmailStatus(page, email) {
-  const input = await openIdentifierInput(page);
-
-  await input.fill(email, { timeout: 8000 });
-  const currentVal = await input.inputValue().catch(() => '');
-  if (currentVal !== email) {
-    await input.click({ force: true, timeout: 4000 }).catch(() => {});
-    await input.fill(email, { timeout: 8000 });
+  // Fallback jika tombol kembali / modal tidak memunculkan input email
+  onPhase('Navigasi ulang ke halaman input email...');
+  await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
+  if (
+    await getVisibleEmailInput()
+      .waitFor({ state: 'visible', timeout: 3000 })
+      .then(() => true)
+      .catch(() => false)
+  ) {
+    await waitForUiSettle(page);
+    if (await getVisibleEmailInput().isVisible().catch(() => false)) {
+      return getVisibleEmailInput();
+    }
   }
 
-  const outcomePromise = startOutcomeWaiter(page, CHECK_TIMEOUT_MS);
+  await page.goto(FALLBACK_IDENTIFIER_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await getVisibleEmailInput().waitFor({ state: 'visible', timeout: 20000 });
+  await waitForUiSettle(page);
+  return getVisibleEmailInput();
+}
 
-  const nextBtn = page.locator(NEXT_BTN_SELECTOR).first();
-  if (await nextBtn.isVisible().catch(() => false)) {
-    await nextBtn.click({ timeout: 5000 }).catch(async () => {
-      await nextBtn.click({ force: true, timeout: 4000 }).catch(async () => {
-        await input.press('Enter');
-      });
-    });
+async function fillAndSubmitEmail(page, email, onPhase = () => {}) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const input = page.locator(EMAIL_INPUT_SELECTOR).first();
+      await input.waitFor({ state: 'visible', timeout: 8000 });
+      await waitForUiSettle(page, 1200);
+
+      // Re-acquire locator after settle in case Google re-rendered the DOM
+      const freshInput = page.locator(EMAIL_INPUT_SELECTOR).first();
+      await freshInput.waitFor({ state: 'visible', timeout: 5000 });
+
+      await freshInput.fill(email, { timeout: 8000 });
+      const currentVal = await freshInput.inputValue().catch(() => '');
+      if (currentVal !== email) {
+        await freshInput.click({ force: true, timeout: 4000 }).catch(() => {});
+        await freshInput.press('ControlOrMeta+A').catch(() => {});
+        await freshInput.fill(email, { timeout: 8000 });
+      }
+
+      const nextBtn = page
+        .locator('#identifierNext button, #identifierNext, button:has-text("Berikutnya"), button:has-text("Next")')
+        .first();
+      if (await nextBtn.isVisible().catch(() => false)) {
+        try {
+          await nextBtn.click({ timeout: 5000 });
+        } catch {
+          await nextBtn.click({ force: true, timeout: 4000 }).catch(async () => {
+            await freshInput.press('Enter');
+          });
+        }
+      } else {
+        await freshInput.press('Enter');
+      }
+      return;
+    } catch (err) {
+      if (attempt === 3) {
+        onPhase('Membuka ulang halaman login karena transisi halaman...');
+        await page.goto(FALLBACK_IDENTIFIER_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+        const fallbackInput = page.locator(EMAIL_INPUT_SELECTOR).first();
+        await fallbackInput.waitFor({ state: 'visible', timeout: 15000 });
+        await fallbackInput.fill(email);
+        const nextBtn = page
+          .locator('#identifierNext button, #identifierNext, button:has-text("Berikutnya"), button:has-text("Next")')
+          .first();
+        await nextBtn.click({ force: true }).catch(() => fallbackInput.press('Enter'));
+        return;
+      }
+      await page.waitForTimeout(450);
+    }
+  }
+}
+
+async function checkEmailStatus(page, email, previousEmail, isFirst, onPhase = () => {}) {
+  if (isFirst) {
+    onPhase('Membuka halaman login Google...');
+    await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const firstInput = page.locator(EMAIL_INPUT_SELECTOR).first();
+    const hasEmailBox = await firstInput
+      .waitFor({ state: 'visible', timeout: 7000 })
+      .then(() => true)
+      .catch(() => false);
+
+    if (!hasEmailBox) {
+      onPhase('Membuka halaman identifier cadangan...');
+      await page.goto(FALLBACK_IDENTIFIER_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await page.locator(EMAIL_INPUT_SELECTOR).first().waitFor({ state: 'visible', timeout: 20000 });
+    }
   } else {
-    await input.press('Enter');
+    await returnToIdentifierScreen(page, previousEmail, onPhase);
   }
 
-  return outcomePromise;
+  const pwdSelector =
+    'input[name="Passwd"]:not([aria-hidden="true"]), input[type="password"]:not([name="hiddenPassword"]):not([aria-hidden="true"])';
+  const captchaTextRegex =
+    /konfirmasi bahwa anda bukan robot|confirm you['’]?re not a robot|saya bukan robot|i['’]?m not a robot|ketik teks yang anda lihat|type the text you hear or see/i;
+  const accountInvalidRegex =
+    /tidak dapat menemukan akun google anda|couldn['’]t find your google account|akun anda telah dinonaktifkan|your account has been disabled/i;
+
+  const prevErrorLoc = page.getByText(accountInvalidRegex).first();
+  const hadPreviousInvalidError = await prevErrorLoc.isVisible().catch(() => false);
+
+  onPhase(`Ganti & kirim email ${email}...`);
+  await fillAndSubmitEmail(page, email, onPhase);
+
+  if (hadPreviousInvalidError) {
+    await prevErrorLoc.waitFor({ state: 'hidden', timeout: 2000 }).catch(() => {});
+  }
+  await page.waitForTimeout(450);
+  onPhase('Menunggu respons Google...');
+
+  for (let i = 0; i < 35; i++) {
+    const pwdVisible = await page.locator(pwdSelector).first().isVisible().catch(() => false);
+    if (pwdVisible) {
+      return { status: 'live', reason: 'Kolom password tersedia' };
+    }
+
+    const currentUrl = page.url().toLowerCase();
+    const hasCaptchaUrl =
+      currentUrl.includes('/challenge/recaptcha') || currentUrl.includes('/challenge/captcha');
+    const hasCaptchaFrame = await page
+      .locator('iframe[src*="recaptcha"], iframe[title*="reCAPTCHA" i], .g-recaptcha, #captchaimg')
+      .first()
+      .isVisible()
+      .catch(() => false);
+    const hasCaptchaText = await page
+      .getByText(captchaTextRegex)
+      .first()
+      .isVisible()
+      .catch(() => false);
+
+    if (hasCaptchaUrl || hasCaptchaFrame || hasCaptchaText) {
+      return { status: 'die', reason: 'Terkena verifikasi Captcha (Saya bukan robot)' };
+    }
+
+    if (!hadPreviousInvalidError || i >= 3) {
+      const hasInvalidAccount = await prevErrorLoc.isVisible().catch(() => false);
+      if (hasInvalidAccount) {
+        return { status: 'die', reason: 'Email tidak ditemukan atau dinonaktifkan' };
+      }
+    }
+
+    await page.waitForTimeout(450);
+  }
+
+  return { status: 'die', reason: `Timeout menunggu kolom password (${page.url().split('?')[0]})` };
 }
 
-// ============================================================================
-// MAIN BATCH WORKER RUNNER (SESI 1, SESI 2, ...)
-// ============================================================================
 async function main() {
-  const { filePath, emails, rawLines } = loadEmailList();
-  const sourceFileName = path.basename(filePath);
+  const { filePath, emails } = loadEmailList();
   const executablePath = resolveChromiumExecutable();
   const startedAt = Date.now();
 
-  const livePath = path.resolve(process.cwd(), 'live.txt');
-  const diePath = path.resolve(process.cwd(), 'die.txt');
-  const fileManager = createQueueFileManager(filePath, rawLines, livePath, diePath);
+  ui.banner(path.basename(filePath), emails.length);
+  const device = resolveDeviceProfile(executablePath, {
+    layout: process.env.DEVICE_LAYOUT || 'mobile',
+    locale: 'id-ID',
+    log: ui,
+  });
+  const vpn = await initVpnSession(ui);
+  ui.spin('Meluncurkan browser Chromium (1 sesi cepat)...');
 
-  const activeConcurrency = Math.min(CONCURRENCY, emails.length);
-  const totalSessions = Math.ceil(emails.length / activeConcurrency);
-
-  console.log(
-    `${C.dim}[${nowTime()}]${C.reset} ${C.brightCyan}▶${C.reset} Mulai cek ${C.white}${emails.length}${C.reset} email (${sourceFileName}) | ${C.brightCyan}${activeConcurrency} worker/sesi${C.reset} (${totalSessions} sesi)`
+  const browser = await chromium.launch(
+    vpn.getLaunchOptions({
+      executablePath,
+      headless: HEADLESS,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--no-zygote',
+        '--disable-blink-features=AutomationControlled',
+        `--lang=${device.locale}`,
+        `--window-size=${device.viewport.width},${device.viewport.height}`,
+      ],
+    })
   );
 
-  const browserManager = createBrowserManager(executablePath);
-  await browserManager.init();
+  const context = await browser.newContext(device.getContextOptions());
 
-  let liveCount = 0;
-  let dieCount = 0;
-  let errorCount = 0;
+  await vpn.verifyBrowserIp(context);
+  await device.applyStealth(context);
+
+  const page = await context.newPage();
+  page.setDefaultTimeout(25000);
+
+  const liveList = [];
+  const dieList = [];
   let interrupted = false;
 
-  const handleSignal = async (signal) => {
-    if (interrupted) return;
+  const onSigInt = async () => {
     interrupted = true;
-    if (IS_TTY) {
-      process.stdout.write('\x1b[?25h');
-    }
-    console.log(
-      `\n${C.dim}[${nowTime()}]${C.reset} ${C.brightYellow}⚠${C.reset} Dihentikan (${signal}) | LIVE: ${liveCount} | DIE: ${dieCount} | TIMEOUT/ERROR: ${errorCount}`
-    );
-    await fileManager.flush();
-    await browserManager.close();
-    process.exit(signal === 'SIGINT' ? 130 : 143);
+    ui.stopSpin();
+    ui.warn('Dihentikan oleh pengguna (SIGINT). Menyimpan hasil sementara...');
+    saveResults(liveList, dieList);
+    await vpn.close();
+    ui.summary(liveList.length + dieList.length, emails.length, liveList.length, dieList.length, Date.now() - startedAt);
+    process.exit(130);
   };
-  process.on('SIGINT', handleSignal);
-  process.on('SIGTERM', handleSignal);
+  process.on('SIGINT', onSigInt);
 
-  async function processOneItem(email, workerIdx, display) {
-    const itemStart = Date.now();
-    let context = null;
-    let page = null;
-    let leased = false;
-    let finalLine = `${C.brightRed}✖ ERROR${C.reset} -> Tetap di ${sourceFileName}`;
-
-    try {
-      // Step 1: Membuka sesi bersih baru
-      display.setWorkerStatus(workerIdx, `${C.brightCyan}▶${C.reset} Membuka sesi bersih baru...`);
-      const browser = await browserManager.acquireLease();
-      leased = true;
-
-      context = await browser.newContext({
-        locale: 'id-ID',
-        viewport: { width: 1280, height: 900 },
-        userAgent:
-          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-      });
-
-      await context.addInitScript(() => {
-        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-      });
-
-      await context.route('**/*', (route) => {
-        if (BLOCKED_RESOURCE_TYPES.has(route.request().resourceType())) {
-          return route.abort();
-        }
-        return route.continue();
-      });
-
-      page = await context.newPage();
-      page.setDefaultTimeout(CHECK_TIMEOUT_MS);
-
-      // Step 2: Mengecek status email
-      display.setWorkerStatus(workerIdx, `${C.blue}⏳${C.reset} Mengecek status email...`);
-      const result = await checkEmailStatus(page, email);
-      const dur = formatDuration(Date.now() - itemStart);
-
-      // Step 3: Update file & tampilkan hasil sementara
-      if (result.status === 'live') {
-        await fileManager.recordResult(email, 'LIVE');
-        liveCount += 1;
-        finalLine = `${C.brightGreen}✔ LIVE (${dur})${C.reset} ${C.dim}-> live.txt${C.reset}`;
-      } else if (result.isTimeout || result.status === 'timeout') {
-        errorCount += 1;
-        finalLine = `${C.brightYellow}⚠ TIMEOUT (${dur})${C.reset} ${C.dim}-> Tetap di ${sourceFileName}${C.reset}`;
-      } else {
-        await fileManager.recordResult(email, 'DIE');
-        dieCount += 1;
-        finalLine = `${C.brightRed}✖ DIE (${dur})${C.reset} - ${result.reason} ${C.dim}-> die.txt${C.reset}`;
-      }
-      display.setWorkerStatus(workerIdx, finalLine);
-    } catch (err) {
-      const dur = formatDuration(Date.now() - itemStart);
-      errorCount += 1;
-      const shortErr = clipPlain(String(err?.message || 'Unknown error').split('\n')[0], 34);
-      finalLine = `${C.brightRed}✖ ERROR (${dur})${C.reset} - ${shortErr} ${C.dim}-> Tetap di ${sourceFileName}${C.reset}`;
-      display.setWorkerStatus(workerIdx, finalLine);
-    } finally {
-      // Step 4: Menutup & menghapus sesi lalu tampilkan status akhir
-      display.setWorkerStatus(workerIdx, `${C.cyan}🧹${C.reset} ${C.dim}Menutup & menghapus sesi...${C.reset}`);
-      if (page) {
-        await page.close().catch(() => {});
-      }
-      if (context) {
-        await context.close().catch(() => {});
-      }
-      if (leased) {
-        browserManager.releaseLease();
-      }
-      display.setWorkerStatus(workerIdx, finalLine);
-      display.emitNonTtyFinal(workerIdx);
-    }
-  }
-
+  let previousEmail = '';
   try {
-    for (let s = 0; s < totalSessions; s++) {
+    for (let i = 0; i < emails.length; i++) {
       if (interrupted) break;
+      const email = emails[i];
+      const itemStart = Date.now();
+      const pct = Math.round((i / Math.max(1, emails.length)) * 100);
+      const tally = `${C.green}✓${liveList.length}${C.reset}/${C.red}✖${dieList.length}${C.reset}`;
+      ui.spin(`[${i + 1}/${emails.length} • ${pct}% | ${tally}] ${email}`);
 
-      const batchStart = s * activeConcurrency;
-      const batchEmails = emails.slice(batchStart, batchStart + activeConcurrency);
-      const display = createBatchDisplay(s + 1, batchStart, batchEmails, emails.length);
-
-      display.init();
       try {
-        await Promise.all(
-          batchEmails.map((email, workerIdx) => processOneItem(email, workerIdx, display))
-        );
-      } finally {
-        display.finish();
+        const result = await checkEmailStatus(page, email, previousEmail, i === 0, (phase) => {
+          ui.updateSpin(`[${i + 1}/${emails.length} | ${tally}] ${email} — ${C.dim}${phase}${C.reset}`);
+        });
+        if (result.status === 'live') {
+          liveList.push(email);
+          ui.result(i, emails.length, 'live', email, result.reason, Date.now() - itemStart);
+        } else {
+          dieList.push(email);
+          ui.result(i, emails.length, 'die', email, result.reason, Date.now() - itemStart);
+        }
+      } catch (err) {
+        dieList.push(email);
+        ui.result(i, emails.length, 'die', email, `Error: ${err.message}`, Date.now() - itemStart);
       }
+
+      previousEmail = email;
+      saveResults(liveList, dieList);
     }
-    await fileManager.flush();
   } finally {
-    if (IS_TTY) {
-      process.stdout.write('\x1b[?25h');
-    }
-    process.off('SIGINT', handleSignal);
-    process.off('SIGTERM', handleSignal);
-    await browserManager.close();
+    process.off('SIGINT', onSigInt);
+    ui.stopSpin();
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+    await vpn.close();
   }
 
-  const totalChecked = liveCount + dieCount + errorCount;
-  const remaining = fileManager.remainingCount();
-  console.log(
-    `${C.dim}[${nowTime()}]${C.reset} ${C.brightGreen}✔${C.reset} Selesai: ${totalChecked}/${emails.length} diproses (${formatDuration(Date.now() - startedAt)}) | ${C.brightGreen}LIVE: ${liveCount}${C.reset} (live.txt) | ${C.brightRed}DIE: ${dieCount}${C.reset} (die.txt) | ${C.brightYellow}TIMEOUT/ERROR: ${errorCount}${C.reset} (sisa ${remaining} di ${sourceFileName})`
-  );
+  ui.summary(liveList.length + dieList.length, emails.length, liveList.length, dieList.length, Date.now() - startedAt);
 }
 
 main().catch((err) => {
-  if (IS_TTY) {
-    process.stdout.write('\x1b[?25h');
-  }
-  console.error(`${C.dim}[${nowTime()}]${C.reset} ${C.brightRed}✖ Fatal error: ${err.message}${C.reset}`);
+  ui.stopSpin();
+  ui.fail(`Fatal error: ${err.message}`);
   process.exit(1);
 });
