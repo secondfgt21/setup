@@ -639,6 +639,14 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
     await page.waitForTimeout(500);
   }
 
+  const isMuseDomain = (url) => /^https?:\/\/([^/]+\.)?muse\.ai(\/|$)/i.test(url || '');
+  const isMuseAccessUrl = (url) =>
+    /^https?:\/\/([^/]+\.)?muse\.ai\/access(\/|$|\?)/i.test(url || '');
+  const isAuthOrConsentUrl = (url) =>
+    /\/(access|auth|login|consent|checkpoint)(\/|$|\?)/i.test(url || '');
+  const isMuseMainAppUrl = (url) =>
+    isMuseDomain(url) && !isMuseAccessUrl(url) && !isAuthOrConsentUrl(url);
+
   const metaAccountScreenRegex =
     /lanjutkan dengan akun meta anda|continue with your meta account|kami menemukan akun meta yang terkait|we found a meta account|profil akan memiliki akses ke muse|profile will have access to muse/i;
   const disclaimerScreenRegex =
@@ -650,29 +658,41 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
     for (const scope of [page, ...page.frames()]) {
       await scope
         .evaluate(() => {
-          window.scrollTo(0, document.body?.scrollHeight || 9999);
+          const maxH = Math.max(
+            document.documentElement?.scrollHeight || 0,
+            document.body?.scrollHeight || 0,
+            9999
+          );
+          window.scrollTo(0, maxH);
+          if (document.documentElement) document.documentElement.scrollTop = maxH;
+          if (document.body) document.body.scrollTop = maxH;
           document.querySelectorAll('*').forEach((el) => {
-            if (el.scrollHeight > el.clientHeight + 8) {
+            if (el.scrollHeight > el.clientHeight + 4) {
               el.scrollTop = el.scrollHeight;
+              el.dispatchEvent(new Event('scroll', { bubbles: true }));
             }
           });
+          window.dispatchEvent(new Event('scroll'));
         })
         .catch(() => {});
     }
+    await page.mouse.wheel(0, 800).catch(() => {});
   };
 
   const clickPostOtpContinue = async (requireScroll = false) => {
     if (requireScroll) {
       await scrollAllContainersToBottom();
-      await page.waitForTimeout(250).catch(() => {});
+      await page.waitForTimeout(300).catch(() => {});
     }
 
     const btnFound = await findVisibleLocatorInAllFrames(page, (scope) =>
-      scope.locator('button, [role="button"], input[type="submit"]').filter({
+      scope.locator('button, [role="button"], input[type="submit"], a').filter({
         hasText: continueBtnRegex,
       })
     );
     if (!btnFound) return false;
+
+    await btnFound.locator.scrollIntoViewIfNeeded().catch(() => {});
 
     const isBtnDisabled = async () =>
       btnFound.locator
@@ -688,7 +708,7 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
 
     if (await isBtnDisabled()) {
       await scrollAllContainersToBottom();
-      for (let t = 0; t < 10; t++) {
+      for (let t = 0; t < 12; t++) {
         await page.waitForTimeout(400).catch(() => {});
         if (!(await isBtnDisabled())) break;
       }
@@ -704,7 +724,7 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
   let loggedMetaScreen = false;
   let loggedDisclaimerScreen = false;
 
-  for (let w = 0; w < 60; w++) {
+  for (let w = 0; w < 70; w++) {
     const otpErr = await findVisibleLocatorInAllFrames(page, (scope) =>
       scope.getByText(otpErrRegex)
     );
@@ -714,21 +734,30 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
     }
 
     const currentUrl = page.url();
-    const isDisclaimerUrl = /\/access\/dis/i.test(currentUrl);
+    const onAccessUrl = isMuseAccessUrl(currentUrl);
+    const onAuthPath = isAuthOrConsentUrl(currentUrl);
+    const onMuse = isMuseDomain(currentUrl);
+
     const hasMetaScreen = Boolean(
       await findVisibleLocatorInAllFrames(page, (scope) =>
         scope.getByText(metaAccountScreenRegex)
       )
     );
     const hasDisclaimerScreen =
-      isDisclaimerUrl ||
+      onAccessUrl ||
       Boolean(
         await findVisibleLocatorInAllFrames(page, (scope) =>
           scope.getByText(disclaimerScreenRegex)
         )
       );
 
-    if (hasMetaScreen && Date.now() - lastActionAt > 2200) {
+    const hasSpinner = Boolean(
+      await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.locator('[role="progressbar"]')
+      )
+    );
+
+    if (hasMetaScreen && !hasSpinner && Date.now() - lastActionAt > 3000) {
       if (!loggedMetaScreen) {
         ui.botSub(index, email, 'Muncul "Lanjutkan dengan Akun Meta Anda", klik Lanjut...');
         loggedMetaScreen = true;
@@ -736,37 +765,51 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
       const clicked = await clickPostOtpContinue(false).catch(() => false);
       if (clicked) {
         lastActionAt = Date.now();
-        await page.waitForTimeout(1200);
+        await page.waitForTimeout(1400);
         continue;
       }
     }
 
-    if (hasDisclaimerScreen && Date.now() - lastActionAt > 2200) {
+    if (hasDisclaimerScreen && !hasSpinner && Date.now() - lastActionAt > 3000) {
       if (!loggedDisclaimerScreen) {
-        ui.botSub(index, email, 'Muncul "Mulai menggunakan Muse", klik Lanjut...');
+        ui.botSub(
+          index,
+          email,
+          `Masih di ${shortUrl(currentUrl)} ("Mulai menggunakan Muse"), klik Lanjut...`
+        );
         loggedDisclaimerScreen = true;
       }
       const clicked = await clickPostOtpContinue(true).catch(() => false);
       if (clicked) {
         lastActionAt = Date.now();
-        await page.waitForTimeout(1200);
+        await page.waitForTimeout(1500);
         continue;
       }
     }
 
-    const onMuseDomain = /^https?:\/\/([^/]+\.)?muse\.ai(\/|$)/i.test(currentUrl);
-    const onAuthPath = /\/(access|auth|login|consent|checkpoint)/i.test(currentUrl);
-    if ((!onMuseDomain || onAuthPath) && !hasMetaScreen && !hasDisclaimerScreen && w >= 3 && Date.now() - lastActionAt > 3000) {
-      const clickedFallback = await clickPostOtpContinue(false).catch(() => false);
+    if (
+      (!onMuse || onAccessUrl || onAuthPath) &&
+      !hasMetaScreen &&
+      !hasDisclaimerScreen &&
+      !hasSpinner &&
+      w >= 2 &&
+      Date.now() - lastActionAt > 3200
+    ) {
+      const clickedFallback = await clickPostOtpContinue(onAccessUrl).catch(() => false);
       if (clickedFallback) {
         lastActionAt = Date.now();
-        await page.waitForTimeout(1200);
+        await page.waitForTimeout(1400);
         continue;
       }
     }
 
     const cookieState = await hasRequiredSessionCookies(context);
-    if (onMuseDomain && cookieState.valid && !hasMetaScreen && !hasDisclaimerScreen && !isDisclaimerUrl) {
+    if (
+      isMuseMainAppUrl(currentUrl) &&
+      cookieState.valid &&
+      !hasMetaScreen &&
+      !hasDisclaimerScreen
+    ) {
       reachedDashboard = true;
       break;
     }
@@ -774,8 +817,15 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
     await page.waitForTimeout(950);
   }
 
-  if (!reachedDashboard && /muse\.ai/i.test(page.url())) {
+  if (isMuseMainAppUrl(page.url())) {
     await page.waitForLoadState('networkidle').catch(() => {});
+  }
+
+  const finalUrl = page.url();
+  if (!reachedDashboard || !isMuseMainAppUrl(finalUrl)) {
+    throw new Error(
+      `Belum redirect ke halaman utama muse.ai (masih di ${shortUrl(finalUrl)}), cookie belum diambil.`
+    );
   }
 
   // Step 7: Cek Validitas Cookie Login
