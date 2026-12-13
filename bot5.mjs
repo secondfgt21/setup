@@ -666,6 +666,8 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
     /lanjutkan dengan akun meta anda|continue with your meta account|kami menemukan akun meta yang terkait|we found a meta account|profil akan memiliki akses ke muse|profile will have access to muse/i;
   const disclaimerScreenRegex =
     /mulai menggunakan muse|start using muse|get started with muse|agen ai pribadi anda|your personal ai agent|anda memegang kendali|you['’]?re in control|dengan melanjutkan, anda menyetujui ketentuan muse/i;
+  const waitlistScreenRegex =
+    /anda dalam daftar tunggu|you['’]?re on the waitlist|you are on the waitlist|gabung ke daftar tunggu|join the waitlist|daftar tunggu untuk muse|waitlist for muse|not available in your country|tidak tersedia di negara anda/i;
   const continueBtnRegex =
     /^\s*(lanjut|lanjutkan|continue|setuju|agree|accept|terima|mulai|get started|allow|izinkan)\s*$/i;
 
@@ -758,19 +760,36 @@ async function fillOtpWaitDashboardAndExport(session, isBatch) {
         scope.getByText(metaAccountScreenRegex)
       )
     );
-    const hasDisclaimerScreen =
-      onAccessUrl ||
-      Boolean(
-        await findVisibleLocatorInAllFrames(page, (scope) =>
-          scope.getByText(disclaimerScreenRegex)
-        )
-      );
+    const hasDisclaimerScreen = Boolean(
+      await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.getByText(disclaimerScreenRegex)
+      )
+    );
+    const waitlistLoc = await findVisibleLocatorInAllFrames(page, (scope) =>
+      scope.getByText(waitlistScreenRegex)
+    );
 
     const hasSpinner = Boolean(
       await findVisibleLocatorInAllFrames(page, (scope) =>
         scope.locator('[role="progressbar"]')
       )
     );
+
+    if (waitlistLoc && !hasDisclaimerScreen && !hasMetaScreen && !hasSpinner) {
+      await page.waitForTimeout(1500).catch(() => {});
+      const stillWaitlist = await findVisibleLocatorInAllFrames(page, (scope) =>
+        scope.getByText(waitlistScreenRegex)
+      );
+      if (stillWaitlist) {
+        const snippet = (await stillWaitlist.locator.innerText().catch(() => 'Daftar tunggu'))
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 90);
+        throw new Error(
+          `Akun berada di halaman Daftar Tunggu Muse (${shortUrl(page.url())}): "${snippet}"`
+        );
+      }
+    }
 
     if (hasMetaScreen && !hasSpinner && Date.now() - lastActionAt > 3000) {
       if (!loggedMetaScreen) {
@@ -972,6 +991,7 @@ async function main() {
   ];
 
   let sharedBrowser = null;
+  let vpnTimezoneId = process.env.DEVICE_TIMEZONE || '';
   const sessions = [];
 
   const createSession = async (email, idx) => {
@@ -982,7 +1002,9 @@ async function main() {
       );
     }
     const targetBrowser = ownBrowser || sharedBrowser;
-    const context = await targetBrowser.newContext(device.getContextOptions());
+    const context = await targetBrowser.newContext(
+      device.getContextOptions(vpnTimezoneId ? { timezoneId: vpnTimezoneId } : {})
+    );
     await device.applyStealth(context);
     const page = await context.newPage();
     page.setDefaultTimeout(30000);
@@ -1029,12 +1051,28 @@ async function main() {
   });
 
   try {
+    // Cek IP & zona waktu VPN sebelum membuka session agar timezoneId cocok dengan negara VPN
+    let probeBrowser = null;
+    let probeContext = null;
+    try {
+      const targetProbeBrowser =
+        sharedBrowser ||
+        (probeBrowser = await chromium.launch(
+          vpn.getLaunchOptions({ executablePath, headless: HEADLESS, args: launchArgs })
+        ));
+      probeContext = await targetProbeBrowser.newContext(device.getContextOptions());
+      const vpnGeo = await vpn.verifyBrowserIp(probeContext);
+      if (!vpnTimezoneId && vpnGeo?.timezone?.id) {
+        vpnTimezoneId = vpnGeo.timezone.id;
+        ui.info(`Timezone browser disinkronkan ke VPN: ${vpnTimezoneId}`);
+      }
+    } finally {
+      await probeContext?.close().catch(() => {});
+      await probeBrowser?.close().catch(() => {});
+    }
+
     const created = await Promise.all(emails.map((email, idx) => createSession(email, idx)));
     sessions.push(...created);
-
-    if (sessions.length > 0) {
-      await vpn.verifyBrowserIp(sessions[0].context);
-    }
 
     // FASE 1 (PARALEL): Buka https://muse.ai/ -> Sign In -> Isi Email -> Submit -> Layar OTP
     ui.step(

@@ -149,6 +149,7 @@ function waitForPortOpen(host, port, timeoutMs = 8000) {
 }
 
 function buildWireproxyConfig(rawWgConf, socksPort) {
+  const allowIpv6 = process.env.VPN_ALLOW_IPV6 === 'true';
   const allowedInterfaceKeys = new Set(['privatekey', 'address', 'dns', 'mtu']);
   const allowedPeerKeys = new Set([
     'publickey',
@@ -157,6 +158,16 @@ function buildWireproxyConfig(rawWgConf, socksPort) {
     'allowedips',
     'persistentkeepalive',
   ]);
+
+  const filterIpv4List = (rawVal) => {
+    const parts = rawVal
+      .split(',')
+      .map((v) => v.trim())
+      .filter(Boolean);
+    if (allowIpv6 || parts.length === 0) return rawVal;
+    const ipv4Only = parts.filter((v) => !v.includes(':'));
+    return (ipv4Only.length > 0 ? ipv4Only : parts).join(', ');
+  };
 
   const outLines = [];
   let section = '';
@@ -182,13 +193,19 @@ function buildWireproxyConfig(rawWgConf, socksPort) {
     if (section === 'interface' && allowedInterfaceKeys.has(keyLower)) {
       if (keyLower === 'dns' && val.includes(',')) {
         // Ambil DNS IPv4 pertama agar kompatibel di semua versi wireproxy
-        val = val
-          .split(',')
-          .map((v) => v.trim())
-          .find((v) => v.includes('.')) || val.split(',')[0].trim();
+        val =
+          val
+            .split(',')
+            .map((v) => v.trim())
+            .find((v) => v.includes('.')) || val.split(',')[0].trim();
+      } else if (keyLower === 'address') {
+        val = filterIpv4List(val);
       }
       outLines.push(`${key} = ${val}`);
     } else if (section === 'peer' && allowedPeerKeys.has(keyLower)) {
+      if (keyLower === 'allowedips') {
+        val = filterIpv4List(val);
+      }
       outLines.push(`${key} = ${val}`);
     }
   }
