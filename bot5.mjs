@@ -87,12 +87,111 @@ function shortUrl(rawUrl) {
   }
 }
 
+function clipAnsiLine(ansiStr, maxCols) {
+  if (!IS_TTY || !maxCols || maxCols < 20) return ansiStr;
+  let visible = 0;
+  let out = '';
+  let i = 0;
+  let truncated = false;
+  while (i < ansiStr.length) {
+    if (ansiStr[i] === '\x1b' && ansiStr[i + 1] === '[') {
+      const mIdx = ansiStr.indexOf('m', i);
+      if (mIdx !== -1) {
+        out += ansiStr.slice(i, mIdx + 1);
+        i = mIdx + 1;
+        continue;
+      }
+    }
+    if (visible >= maxCols - 1) {
+      truncated = true;
+      break;
+    }
+    out += ansiStr[i];
+    visible += 1;
+    i += 1;
+  }
+  if (truncated) {
+    return `${out}…${C.reset}`;
+  }
+  return out;
+}
+
 const ui = {
+  _board: null,
   spin() {},
   stopSpin() {},
 
   _print(line) {
     process.stdout.write(`${line}\n`);
+  },
+
+  startLiveBoard(sessionList, initialMsg = 'Menunggu...') {
+    this.finishLiveBoard();
+    const rows = sessionList.map((s) => ({
+      index: s.index,
+      email: s.email,
+      text: `${C.dim}${initialMsg}${C.reset}`,
+    }));
+    const indexMap = new Map(rows.map((r, pos) => [r.index, pos]));
+    this._board = {
+      rows,
+      indexMap,
+      renderedOnce: false,
+      lastRenderedLines: rows.length,
+    };
+
+    if (IS_TTY) {
+      process.stdout.write('\x1b[?25l');
+      this._renderLiveBoard();
+    }
+  },
+
+  _renderLiveBoard() {
+    const board = this._board;
+    if (!board || !IS_TTY) return;
+
+    const cols = Math.max(32, (process.stdout.columns || 80) - 1);
+    const totalLines = board.rows.length;
+    if (totalLines === 0) return;
+
+    let buf = '';
+    if (board.renderedOnce) {
+      buf += `\x1b[${board.lastRenderedLines}A\r`;
+    }
+    for (const row of board.rows) {
+      const prefix = `${C.bold}${C.brightCyan}w${row.index + 1}${C.reset} ${C.dim}:${C.reset} `;
+      const line = clipAnsiLine(`${prefix}${row.text}`, cols);
+      buf += `\x1b[2K${line}\n`;
+    }
+    board.renderedOnce = true;
+    board.lastRenderedLines = totalLines;
+    process.stdout.write(buf);
+  },
+
+  finishLiveBoard() {
+    const board = this._board;
+    if (!board) return;
+    if (IS_TTY) {
+      this._renderLiveBoard();
+      process.stdout.write('\x1b[?25h');
+    }
+    this._board = null;
+  },
+
+  _updateBoardRow(idx, formattedStatus, fallbackPrintLine) {
+    const board = this._board;
+    if (board && board.indexMap.has(idx)) {
+      const pos = board.indexMap.get(idx);
+      board.rows[pos].text = formattedStatus;
+      if (IS_TTY) {
+        this._renderLiveBoard();
+      } else if (!/^\s*Menunggu/i.test(formattedStatus)) {
+        this._print(fallbackPrintLine);
+      }
+      return true;
+    }
+    this._print(fallbackPrintLine);
+    return false;
   },
 
   banner() {
@@ -105,6 +204,7 @@ const ui = {
   },
 
   step(tag, msg) {
+    this.finishLiveBoard();
     this._print(`${C.dim}[${nowTime()}]${C.reset} ${C.bold}${C.brightCyan}[${tag}]${C.reset} ${C.white}${msg}${C.reset}`);
   },
 
@@ -129,22 +229,28 @@ const ui = {
   },
 
   botOk(idx, email, msg) {
-    this._print(
-      `   ${C.brightGreen}✓${C.reset} ${C.bold}[#${idx + 1} ${email}]${C.reset} ${C.green}${msg}${C.reset}`
-    );
+    const clean = String(msg || '').replace(/[\r\n]+/g, ' ').trim();
+    const status = `${C.brightGreen}✓ ${clean}${C.reset}`;
+    const fallback = `   ${C.bold}${C.brightCyan}w${idx + 1}${C.reset} ${C.dim}:${C.reset} ${status}`;
+    this._updateBoardRow(idx, status, fallback);
   },
 
   botSub(idx, email, msg) {
-    this._print(`   ${C.cyan}▸${C.reset} ${C.dim}[#${idx + 1} ${email}] ${msg}${C.reset}`);
+    const clean = String(msg || '').replace(/[\r\n]+/g, ' ').trim();
+    const status = `${C.white}${clean}${C.reset}`;
+    const fallback = `   ${C.bold}${C.brightCyan}w${idx + 1}${C.reset} ${C.dim}:${C.reset} ${status}`;
+    this._updateBoardRow(idx, status, fallback);
   },
 
   botFail(idx, email, msg) {
-    this._print(
-      `   ${C.brightRed}✖${C.reset} ${C.bold}[#${idx + 1} ${email}]${C.reset} ${C.red}${msg}${C.reset}`
-    );
+    const clean = String(msg || '').replace(/[\r\n]+/g, ' ').trim();
+    const status = `${C.brightRed}✖ ${clean}${C.reset}`;
+    const fallback = `   ${C.bold}${C.brightCyan}w${idx + 1}${C.reset} ${C.dim}:${C.reset} ${status}`;
+    this._updateBoardRow(idx, status, fallback);
   },
 
   summary(sessions, elapsedMs, batchOutPath = '') {
+    this.finishLiveBoard();
     const okList = sessions.filter((s) => s.status === 'done');
     const divider = `${C.brightCyan}${'─'.repeat(getBoxWidth())}${C.reset}`;
 
@@ -158,11 +264,12 @@ const ui = {
       if (s.status === 'done') {
         const dest = s.outFilename ? ` -> ${C.green}${s.outFilename}${C.reset}` : '';
         console.log(
-          `${C.brightGreen}✓${C.reset} [#${s.index + 1}] ${C.white}${s.email}${C.reset}${dest} (${s.cookieCount} cookie)`
+          `${C.brightGreen}✓${C.reset} [w${s.index + 1}] ${C.white}${s.email}${C.reset}${dest} (${s.cookieCount} cookie)`
         );
       } else {
+        const shotNote = s.screenshot ? ` ${C.dim}(ss: ${s.screenshot})${C.reset}` : '';
         console.log(
-          `${C.brightRed}✖${C.reset} [#${s.index + 1}] ${C.white}${s.email}${C.reset} -> ${C.red}${s.error || 'Gagal'}${C.reset}`
+          `${C.brightRed}✖${C.reset} [w${s.index + 1}] ${C.white}${s.email}${C.reset} -> ${C.red}${s.error || 'Gagal'}${C.reset}${shotNote}`
         );
       }
     }
@@ -174,6 +281,7 @@ const ui = {
 };
 
 function promptInput(question) {
+  ui.finishLiveBoard();
   ui.stopSpin();
   const rl = readline.createInterface({
     input: process.stdin,
@@ -274,24 +382,23 @@ function copyToDownloadDir(localPath, filename) {
 }
 
 async function captureErrorScreenshot(page, idx, email, tag) {
-  if (!page) return;
+  if (!page) return null;
   const safeEmail = sanitizeFilenameEmail(email || 'unknown');
   const filename = `muse-login-err-${idx + 1}-${safeEmail}-${tag}-${Date.now()}.png`;
   const localPath = path.resolve(process.cwd(), filename);
   try {
     await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {});
     await page.waitForTimeout(600).catch(() => {});
-    ui.botSub(idx, email, `URL saat error: ${page.url()}`);
     await page.screenshot({ path: localPath, fullPage: true });
-    ui.botSub(idx, email, `Screenshot error: ${filename}`);
     if (SAVE_ERROR_TO_SDCARD) {
       const dlDir = resolveDownloadDir();
       if (dlDir) {
         fs.copyFileSync(localPath, path.join(dlDir, filename));
       }
     }
+    return filename;
   } catch {
-    // Ignore
+    return null;
   }
 }
 
@@ -1054,6 +1161,7 @@ async function main() {
   };
 
   const cleanupAll = async () => {
+    ui.finishLiveBoard();
     ui.stopSpin();
     for (const s of sessions) {
       await closeSessionBrowser(s);
@@ -1097,19 +1205,24 @@ async function main() {
       '02-04',
       `Menjalankan ${sessions.length} akun secara bersamaan hingga layar kode OTP...`
     );
-    await Promise.all(
-      sessions.map(async (s) => {
-        try {
-          await openMuseReachFormAndSubmitEmail(s);
-        } catch (err) {
-          s.status = 'failed';
-          s.error = err.message;
-          ui.botFail(s.index, s.email, err.message);
-          await captureErrorScreenshot(s.page, s.index, s.email, 'email');
-          await closeSessionBrowser(s);
-        }
-      })
-    );
+    ui.startLiveBoard(sessions, 'Menyiapkan browser...');
+    try {
+      await Promise.all(
+        sessions.map(async (s) => {
+          try {
+            await openMuseReachFormAndSubmitEmail(s);
+          } catch (err) {
+            s.status = 'failed';
+            s.error = err.message;
+            ui.botFail(s.index, s.email, err.message);
+            s.screenshot = await captureErrorScreenshot(s.page, s.index, s.email, 'email');
+            await closeSessionBrowser(s);
+          }
+        })
+      );
+    } finally {
+      ui.finishLiveBoard();
+    }
 
     const otpReadySessions = sessions.filter((s) => s.status === 'awaiting_otp');
     if (otpReadySessions.length === 0) {
@@ -1171,20 +1284,25 @@ async function main() {
       '06-08',
       `Verifikasi OTP & cek cookie untuk ${otpReadySessions.length} akun secara bersamaan...`
     );
-    await Promise.all(
-      otpReadySessions.map(async (s) => {
-        try {
-          await fillOtpWaitDashboardAndExport(s, isBatch);
-        } catch (err) {
-          s.status = 'failed';
-          s.error = err.message;
-          ui.botFail(s.index, s.email, err.message);
-          await captureErrorScreenshot(s.page, s.index, s.email, 'otp');
-        } finally {
-          await closeSessionBrowser(s);
-        }
-      })
-    );
+    ui.startLiveBoard(otpReadySessions, 'Menunggu verifikasi OTP...');
+    try {
+      await Promise.all(
+        otpReadySessions.map(async (s) => {
+          try {
+            await fillOtpWaitDashboardAndExport(s, isBatch);
+          } catch (err) {
+            s.status = 'failed';
+            s.error = err.message;
+            ui.botFail(s.index, s.email, err.message);
+            s.screenshot = await captureErrorScreenshot(s.page, s.index, s.email, 'otp');
+          } finally {
+            await closeSessionBrowser(s);
+          }
+        })
+      );
+    } finally {
+      ui.finishLiveBoard();
+    }
 
     let batchOutPath = '';
     if (isBatch) {
