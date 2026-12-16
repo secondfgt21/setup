@@ -1133,15 +1133,14 @@ async function main() {
       target.otp = otp;
     } else {
       console.log('');
-      ui.info(`Urutan akun menunggu OTP (${otpReadySessions.length} akun):`);
+      console.log(`${C.brightCyan}otp :${C.reset}`);
       otpReadySessions.forEach((s, i) => {
-        console.log(`     ${C.brightCyan}${i + 1}.${C.reset} ${C.white}${s.email}${C.reset}`);
+        console.log(`${C.brightCyan}${i + 1}.${C.reset} ${C.white}${s.email}${C.reset} ${C.dim}:${C.reset}`);
       });
 
-      const otpPromptLabel = otpReadySessions.map((s) => `otp ${s.email}`).join(',');
       while (true) {
         const rawOtps = await promptInput(
-          `\n${C.brightYellow}Masukkan ${otpReadySessions.length} kode OTP dipisah koma (${otpPromptLabel}): ${C.reset}`
+          `\n${C.brightYellow}Masukkan ${otpReadySessions.length} kode OTP (pisah dengan koma ','): ${C.reset}`
         );
         const otpList = rawOtps
           .split(/[\s,;]+/)
