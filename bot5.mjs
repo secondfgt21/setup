@@ -1096,7 +1096,11 @@ async function main() {
     log: ui,
   });
 
-  const vpn = await initVpnSession(ui);
+  const vpn = await initVpnSession(ui, {
+    mode: process.env.VPN_MODE || 'wireproxy',
+    wgConfigPath: process.env.WG_CONF_PATH || 'proton-wg.conf',
+    requireProtonOrVpn: true,
+  });
 
   ui.step(
     '01',

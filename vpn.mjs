@@ -15,7 +15,9 @@ import net from 'node:net';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 // Patch Termux Android agar playwright-core tidak melempar "Unsupported platform: android"
 if (process.platform === 'android') {
@@ -45,10 +47,14 @@ const WG_CONF_CANDIDATES = [
   'wireguard.conf',
 ];
 
-export function loadVpnConfig() {
-  const cfgPath = path.resolve(process.cwd(), 'vpn.config.json');
+export function loadVpnConfig(overrides = {}) {
+  const cfgCandidates = [
+    path.resolve(process.cwd(), 'vpn.config.json'),
+    path.join(MODULE_DIR, 'vpn.config.json'),
+  ];
+  const cfgPath = cfgCandidates.find((p) => fs.existsSync(p));
   let fileCfg = {};
-  if (fs.existsSync(cfgPath)) {
+  if (cfgPath) {
     try {
       fileCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
     } catch {
@@ -59,24 +65,44 @@ export function loadVpnConfig() {
   return {
     ...DEFAULT_CONFIG,
     ...fileCfg,
-    mode: (process.env.VPN_MODE || fileCfg.mode || DEFAULT_CONFIG.mode).toLowerCase(),
-    wgConfigPath: process.env.WG_CONF_PATH || fileCfg.wgConfigPath || DEFAULT_CONFIG.wgConfigPath,
-    proxyServer: process.env.VPN_PROXY || process.env.PROXY_URL || fileCfg.proxyServer || '',
-    proxyUsername: process.env.VPN_PROXY_USER || fileCfg.proxyUsername || '',
-    proxyPassword: process.env.VPN_PROXY_PASS || fileCfg.proxyPassword || '',
+    ...overrides,
+    mode: String(
+      overrides.mode || process.env.VPN_MODE || fileCfg.mode || DEFAULT_CONFIG.mode
+    ).toLowerCase(),
+    wgConfigPath:
+      overrides.wgConfigPath ||
+      process.env.WG_CONF_PATH ||
+      fileCfg.wgConfigPath ||
+      DEFAULT_CONFIG.wgConfigPath,
+    proxyServer:
+      overrides.proxyServer ??
+      (process.env.VPN_PROXY || process.env.PROXY_URL || fileCfg.proxyServer || ''),
+    proxyUsername:
+      overrides.proxyUsername ?? (process.env.VPN_PROXY_USER || fileCfg.proxyUsername || ''),
+    proxyPassword:
+      overrides.proxyPassword ?? (process.env.VPN_PROXY_PASS || fileCfg.proxyPassword || ''),
     requireProtonOrVpn:
-      process.env.VPN_REQUIRE === '1' ||
-      process.env.VPN_REQUIRE === 'true' ||
-      Boolean(fileCfg.requireProtonOrVpn),
+      overrides.requireProtonOrVpn !== undefined
+        ? Boolean(overrides.requireProtonOrVpn)
+        : process.env.VPN_REQUIRE === '1' ||
+          process.env.VPN_REQUIRE === 'true' ||
+          Boolean(fileCfg.requireProtonOrVpn),
   };
 }
 
 function resolveWgConfigFile(preferredPath) {
   const candidates = [preferredPath, ...WG_CONF_CANDIDATES].filter(Boolean);
+  const searchRoots = Array.from(new Set([process.cwd(), MODULE_DIR]));
   for (const relOrAbs of candidates) {
-    const abs = path.resolve(process.cwd(), relOrAbs);
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-      return abs;
+    if (path.isAbsolute(relOrAbs)) {
+      if (fs.existsSync(relOrAbs) && fs.statSync(relOrAbs).isFile()) return relOrAbs;
+      continue;
+    }
+    for (const root of searchRoots) {
+      const abs = path.resolve(root, relOrAbs);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        return abs;
+      }
     }
   }
   return null;
@@ -91,6 +117,7 @@ function resolveWireproxyBinary() {
   const candidates = [
     process.env.WIREPROXY_PATH,
     path.resolve(process.cwd(), 'wireproxy'),
+    path.join(MODULE_DIR, 'wireproxy'),
     process.env.PREFIX ? path.join(process.env.PREFIX, 'bin', 'wireproxy') : '',
     '/data/data/com.termux/files/usr/bin/wireproxy',
     path.join(os.homedir(), 'go', 'bin', 'wireproxy'),
@@ -216,12 +243,12 @@ function buildWireproxyConfig(rawWgConf, socksPort) {
   return outLines.join('\n') + '\n';
 }
 
-export async function initVpnSession(log = {}) {
+export async function initVpnSession(log = {}, overrides = {}) {
   const info = typeof log.info === 'function' ? log.info.bind(log) : () => {};
   const warn = typeof log.warn === 'function' ? log.warn.bind(log) : () => {};
   const ok = typeof log.ok === 'function' ? log.ok.bind(log) : () => {};
 
-  const cfg = loadVpnConfig();
+  const cfg = loadVpnConfig(overrides);
   let activeMode = cfg.mode;
   let proxyConfig = null;
   let wireproxyProc = null;
@@ -274,6 +301,10 @@ export async function initVpnSession(log = {}) {
 
     try {
       await waitForPortOpen('127.0.0.1', socksPort, 8000);
+      await new Promise((r) => setTimeout(r, 150));
+      if (wireproxyProc.exitCode !== null) {
+        throw new Error(`wireproxy berhenti dengan kode ${wireproxyProc.exitCode}`);
+      }
     } catch (err) {
       wireproxyProc.kill('SIGTERM');
       try {
@@ -337,33 +368,72 @@ export async function initVpnSession(log = {}) {
     if (!cfg.checkIpOnStart || (ipChecked && !force)) return null;
     ipChecked = true;
 
+    if (activeMode === 'wireproxy' && (!wireproxyProc || wireproxyProc.exitCode !== null)) {
+      throw new Error('Proses wireproxy Proton WireGuard tidak berjalan.');
+    }
+
     let tempPage = null;
     try {
       tempPage = await browserOrContext.newPage();
-      tempPage.setDefaultTimeout(10000);
-      await tempPage.goto('https://ipwho.is/', { waitUntil: 'domcontentloaded', timeout: 10000 });
-      const raw = await tempPage.evaluate(() => document.body?.innerText || '').catch(() => '');
-      const data = JSON.parse(raw);
+      tempPage.setDefaultTimeout(12000);
 
-      if (data && data.ip) {
-        const isp = data.connection?.isp || data.connection?.org || '-';
-        const country = data.country || data.country_code || '-';
-        ok(`Jaringan Browser: ${data.ip} (${country} • ${isp})`);
+      let data = null;
+      let lastCheckErr = null;
+      const geoEndpoints = [
+        {
+          url: 'https://ipwho.is/',
+          parse: (j) => (j && j.ip ? j : null),
+        },
+        {
+          url: 'https://ipapi.co/json/',
+          parse: (j) =>
+            j && j.ip
+              ? {
+                  ip: j.ip,
+                  country: j.country_name || j.country,
+                  country_code: j.country_code,
+                  connection: { isp: j.org || '-', org: j.org || '-' },
+                  timezone: { id: j.timezone || '' },
+                }
+              : null,
+        },
+      ];
 
-        if (
-          cfg.requireProtonOrVpn &&
-          activeMode !== 'wireproxy' &&
-          !/proton|datacamp|m247|packethub/i.test(`${isp} ${data.connection?.org || ''}`)
-        ) {
-          throw new Error(
-            `IP aktif (${data.ip} - ${isp}) bukan Proton VPN! Pastikan Proton VPN WireGuard sudah terhubung.`
-          );
+      for (const ep of geoEndpoints) {
+        try {
+          await tempPage.goto(ep.url, { waitUntil: 'domcontentloaded', timeout: 12000 });
+          const raw = await tempPage.evaluate(() => document.body?.innerText || '').catch(() => '');
+          const parsed = ep.parse(JSON.parse(raw));
+          if (parsed) {
+            data = parsed;
+            break;
+          }
+        } catch (epErr) {
+          lastCheckErr = epErr;
         }
-        return data;
       }
+
+      if (!data) {
+        throw lastCheckErr || new Error('Gagal membaca IP keluar browser dari tunnel VPN.');
+      }
+
+      const isp = data.connection?.isp || data.connection?.org || '-';
+      const country = data.country || data.country_code || '-';
+      ok(`Jaringan Browser: ${data.ip} (${country} • ${isp})`);
+
+      if (
+        cfg.requireProtonOrVpn &&
+        activeMode !== 'wireproxy' &&
+        !/proton|datacamp|m247|packethub/i.test(`${isp} ${data.connection?.org || ''}`)
+      ) {
+        throw new Error(
+          `IP aktif (${data.ip} - ${isp}) bukan Proton VPN! Pastikan Proton VPN WireGuard sudah terhubung.`
+        );
+      }
+      return data;
     } catch (err) {
-      if (cfg.requireProtonOrVpn && /bukan Proton VPN/i.test(err.message)) {
-        throw err;
+      if (cfg.requireProtonOrVpn) {
+        throw new Error(`Koneksi Proton WireGuard gagal diverifikasi: ${err.message}`);
       }
       warn(`Cek IP VPN dilewati (${err.message})`);
     } finally {
